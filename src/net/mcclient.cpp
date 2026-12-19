@@ -1,0 +1,732 @@
+#include "mcclient.h"
+#include "../core/json.h"
+#include "../core/log.h"
+#include "../world/blocks.h"
+#include "socket.h"
+#include "zlib.h"
+
+#include <chrono>
+#include <cstring>
+
+namespace mcpp {
+
+namespace {
+
+constexpr int32_t MAX_FRAME = 2 * 1024 * 1024;      // compressed frame cap
+constexpr int32_t MAX_CHUNK_BLOB = 4 * 1024 * 1024; // inflated chunk cap
+
+// One 1.8 section = ids(4096) + meta(2048) + blockLight(2048) + skyLight(2048)
+constexpr size_t SECTION_BYTES = 4096 + 2048 + 2048 + 2048;
+
+} // namespace
+
+McClient::McClient(McClientOptions opts) : opts_(std::move(opts)) {}
+
+McClient::~McClient() { shutdown(); }
+
+void McClient::start() {
+    if (running_.load()) return;
+    shutdownFlag_.store(false);
+    running_.store(true);
+    thread_ = std::thread([this] { threadMain(); });
+}
+
+void McClient::shutdown() {
+    shutdownFlag_.store(true);
+    if (thread_.joinable()) thread_.join();
+    running_.store(false);
+    connected_.store(false);
+}
+
+bool McClient::popEvent(McEvent& out) {
+    std::lock_guard<std::mutex> lock(evMtx_);
+    if (events_.empty()) return false;
+    out = std::move(events_.front());
+    events_.pop_front();
+    return true;
+}
+
+void McClient::queueEvent(McEvent ev) {
+    std::lock_guard<std::mutex> lock(evMtx_);
+    if (events_.size() > 4096) events_.pop_front(); // safety cap
+    events_.push_back(std::move(ev));
+}
+
+// ---------------------------------------------------------------- sends
+
+void McClient::sendPacket(int32_t id, const ByteBuffer& payload) {
+    if (!socket_) return;
+    ByteBuffer frame;
+    size_t inner = size_t(payload.size()) + ByteBuffer::varintSize(id);
+    frame.writeVarint(int32_t(inner)); // length prefix
+    frame.writeVarint(id);
+    frame.data.insert(frame.data.end(), payload.data.begin(), payload.data.end());
+    (void)inner;
+
+    if (compressionThreshold_ >= 0) {
+        // Compression enabled: [length][uncompressedSize][body].
+        // Body stays uncompressed only while below the threshold; the client
+        // never sends anything larger, so the 0 prefix is always legal.
+        if (inner >= size_t(compressionThreshold_)) {
+            LOG_WARN("packet %d (%zu bytes) exceeds compression threshold; server may reject", id, inner);
+        }
+        ByteBuffer cframe;
+        ByteBuffer prefix;
+        prefix.writeVarint(0); // uncompressed
+        cframe.writeVarint(int32_t(prefix.size() + inner));
+        cframe.writeVarint(0);
+        cframe.writeVarint(id);
+        cframe.data.insert(cframe.data.end(), payload.data.begin(), payload.data.end());
+        std::lock_guard<std::mutex> lock(sendMtx_);
+        if (socket_) socket_->sendAll(cframe.data.data(), cframe.data.size());
+        return;
+    }
+    std::lock_guard<std::mutex> lock(sendMtx_);
+    if (socket_) socket_->sendAll(frame.data.data(), frame.data.size());
+}
+
+void McClient::sendChatMessage(const std::string& text) {
+    if (!connected_.load()) return;
+    ByteBuffer p;
+    p.writeString(text.substr(0, 256));
+    sendPacket(0x01, p);
+}
+
+void McClient::sendPositionLook(double x, double y, double z, float yaw, float pitch,
+                                bool onGround) {
+    if (!connected_.load()) return;
+    ByteBuffer p;
+    p.writeF64(x);
+    p.writeF64(y);
+    p.writeF64(z);
+    p.writeF32(yaw);
+    p.writeF32(pitch);
+    p.writeU8(onGround ? 1 : 0);
+    sendPacket(0x06, p);
+}
+
+void McClient::sendDigging(int status, int32_t x, int32_t y, int32_t z, int8_t face) {
+    if (!connected_.load()) return;
+    ByteBuffer p;
+    p.writeVarint(status);
+    p.writePosition(x, y, z);
+    p.writeI8(face);
+    sendPacket(0x07, p);
+}
+
+void McClient::sendBlockPlace(int32_t x, int32_t y, int32_t z, int8_t face) {
+    if (!connected_.load()) return;
+    ByteBuffer p;
+    p.writePosition(x, y, z);
+    p.writeI8(face);
+    p.writeI16(-1); // held item: server-side held item
+    p.writeI8(8);   // cursor 8/16
+    p.writeI8(8);
+    p.writeI8(8);
+    sendPacket(0x08, p);
+    // vanilla also swings the arm after placing
+    sendPacket(0x0A, ByteBuffer{});
+}
+
+void McClient::sendHeldSlot(int16_t slot) {
+    if (!connected_.load()) return;
+    ByteBuffer p;
+    p.writeI16(slot);
+    sendPacket(0x09, p);
+}
+
+void McClient::sendSettings(uint8_t viewDistance) {
+    if (!connected_.load()) return;
+    ByteBuffer p;
+    p.writeString("en_US");
+    p.writeI8(int8_t(viewDistance < 2 ? 2 : viewDistance > 32 ? 32 : viewDistance));
+    p.writeI8(0); // chat: enabled
+    p.writeU8(1); // colors: on
+    p.writeU8(127);
+    sendPacket(0x15, p);
+}
+
+void McClient::sendRespawn() {
+    if (!connected_.load()) return;
+    ByteBuffer p;
+    p.writeVarint(0); // perform_respawn
+    sendPacket(0x16, p);
+}
+
+void McClient::sendArmSwing() {
+    if (!connected_.load()) return;
+    sendPacket(0x0A, ByteBuffer{});
+}
+
+// ---------------------------------------------------------------- flow
+
+void McClient::threadMain() {
+    LOG_INFO("connecting to %s:%u as \"%s\" (protocol 47, offline mode)", opts_.host.c_str(),
+             unsigned(opts_.port), opts_.username.c_str());
+
+    auto sock = std::make_unique<TcpSocket>();
+    socket_ = sock.get();
+    if (!socket_->connect(opts_.host, opts_.port, 10)) {
+        queueEvent(EvDisconnected{"connection failed: " + opts_.host});
+        LOG_ERROR("connection failed");
+        socket_ = nullptr;
+        running_.store(false);
+        return;
+    }
+    compressionThreshold_ = -1;
+    settingsSent_ = false;
+    recvBuf_.clear();
+
+    if (!handshake()) { socket_ = nullptr; running_.store(false); return; }
+    if (!login()) { socket_ = nullptr; running_.store(false); return; }
+
+    LOG_INFO("login success — entered play state");
+    playLoop();
+
+    socket_ = nullptr;
+    running_.store(false);
+}
+
+bool McClient::handshake() {
+    ByteBuffer p;
+    p.writeVarint(MC_PROTOCOL_VERSION);
+    p.writeString(opts_.host);
+    p.writeU16(opts_.port);
+    p.writeVarint(2); // next state: login
+    sendPacket(0x00, p);
+    return true;
+}
+
+bool McClient::login() {
+    ByteBuffer p;
+    p.writeString(opts_.username.substr(0, 16));
+    sendPacket(0x00, p);
+
+    while (!shutdownFlag_.load()) {
+        ByteBuffer frame;
+        if (!readNextFrame(frame, "login")) return false;
+        int32_t id;
+        try {
+            id = frame.readVarint();
+        } catch (const ProtocolError& e) {
+            LOG_WARN("bad login packet id: %s", e.what());
+            continue;
+        }
+        handleLoginPacket(id, frame);
+        if (connected_.load()) {
+            recvBuf_.clear();
+            return true;
+        }
+    }
+    return false;
+}
+
+void McClient::handleLoginPacket(int32_t id, ByteBuffer& buf) {
+    switch (id) {
+        case 0x00: { // disconnect
+            std::string reason = buf.readString();
+            std::string plain = chatComponentToPlain(jsonParse(reason));
+            LOG_ERROR("login refused: %s", plain.c_str());
+            queueEvent(EvDisconnected{"login refused: " + (plain.empty() ? reason : plain)});
+            break;
+        }
+        case 0x01: { // encryption request -> we cannot authenticate (offline-mode client)
+            LOG_ERROR("server requires online-mode encryption; this build supports "
+                      "offline-mode servers only");
+            queueEvent(EvDisconnected{"server is online-mode; offline client cannot join"});
+            shutdownFlag_.store(true);
+            break;
+        }
+        case 0x02: { // login success
+            uuid_ = buf.readString();
+            std::string name = buf.readString();
+            connected_.store(true);
+            queueEvent(EvConnected{uuid_, name});
+            break;
+        }
+        case 0x03: // set compression
+            compressionThreshold_ = buf.readVarint();
+            LOG_INFO("compression enabled, threshold=%d", compressionThreshold_);
+            break;
+        default:
+            break;
+    }
+}
+
+bool McClient::readNextFrame(ByteBuffer& frame, const char* phase) {
+    while (!shutdownFlag_.load()) {
+        if (recvBuf_.remaining() < 1) {
+            uint8_t tmp[16384];
+            int n = socket_->recvSome(tmp, sizeof(tmp), 100);
+            if (n < 0) {
+                queueEvent(EvDisconnected{std::string("connection closed during ") + phase});
+                return false;
+            }
+            if (n > 0) recvBuf_.data.insert(recvBuf_.data.end(), tmp, tmp + n);
+            continue;
+        }
+        size_t save = recvBuf_.readPos;
+        int32_t frameLen;
+        try {
+            frameLen = recvBuf_.readVarint();
+        } catch (const ProtocolError&) {
+            recvBuf_.readPos = save;
+            continue;
+        }
+        if (frameLen < 1 || frameLen > MAX_FRAME) {
+            queueEvent(EvDisconnected{std::string("bad frame length in ") + phase});
+            return false;
+        }
+        if (recvBuf_.remaining() < size_t(frameLen)) {
+            recvBuf_.readPos = save;
+            uint8_t tmp[16384];
+            int n = socket_->recvSome(tmp, sizeof(tmp), 100);
+            if (n < 0) {
+                queueEvent(EvDisconnected{std::string("connection closed during ") + phase});
+                return false;
+            }
+            if (n > 0) recvBuf_.data.insert(recvBuf_.data.end(), tmp, tmp + n);
+            continue;
+        }
+
+        frame.data.assign(recvBuf_.data.begin() + recvBuf_.readPos,
+                          recvBuf_.data.begin() + recvBuf_.readPos + size_t(frameLen));
+        recvBuf_.data.erase(recvBuf_.data.begin(),
+                            recvBuf_.data.begin() + recvBuf_.readPos + size_t(frameLen));
+        recvBuf_.readPos = 0;
+
+        if (compressionThreshold_ >= 0) {
+            int32_t declared = 0;
+            try {
+                declared = frame.readVarint();
+            } catch (const ProtocolError& e) {
+                queueEvent(EvDisconnected{std::string("malformed frame: ") + e.what()});
+                return false;
+            }
+            if (declared != 0) {
+                if (declared < 0 || declared > MAX_CHUNK_BLOB) {
+                    queueEvent(EvDisconnected{"bad uncompressed size"});
+                    return false;
+                }
+                std::vector<uint8_t> out;
+                if (!zlibInflate(frame.peekRaw(frame.remaining()), frame.remaining(), out)) {
+                    queueEvent(EvDisconnected{"inflate failed"});
+                    return false;
+                }
+                if (out.size() != size_t(declared)) {
+                    LOG_WARN("frame inflated to %zu, server declared %d", out.size(), declared);
+                    if (out.size() < size_t(declared)) {
+                        queueEvent(EvDisconnected{"inflate size mismatch"});
+                        return false;
+                    }
+                    out.resize(size_t(declared));
+                }
+                frame = ByteBuffer(std::move(out));
+            }
+        }
+        return true;
+    }
+    queueEvent(EvDisconnected{"client shutting down"});
+    return false;
+}
+
+void McClient::playLoop() {
+    sendSettings(opts_.viewDistance);
+    ByteBuffer brand;
+    brand.writeString("MC|Brand");
+    brand.writeString("MineCraft-CPP");
+    sendPacket(0x17, brand);
+
+    while (!shutdownFlag_.load()) {
+        ByteBuffer frame;
+        if (!readNextFrame(frame, "play")) break;
+
+        int32_t id;
+        try {
+            id = frame.readVarint();
+        } catch (const ProtocolError& e) {
+            LOG_WARN("bad packet id: %s", e.what());
+            continue;
+        }
+        try {
+            handlePlayPacket(id, frame);
+        } catch (const ProtocolError& e) {
+            LOG_WARN("packet 0x%02X parse error: %s", id, e.what());
+        }
+    }
+}
+
+void McClient::handlePlayPacket(int32_t id, ByteBuffer& buf) {
+    switch (id) {
+        case 0x00: { // keep alive -> echo immediately
+            int32_t token = buf.readVarint();
+            ByteBuffer p;
+            p.writeVarint(token);
+            sendPacket(0x00, p);
+            break;
+        }
+        case 0x01: { // join game
+            EvJoin ev;
+            ev.entityId = buf.readI32();
+            ev.gameMode = buf.readU8();
+            ev.dimension = buf.readI8();
+            buf.readU8(); // difficulty
+            buf.readU8(); // max players
+            ev.levelType = buf.readString();
+            queueEvent(ev);
+            break;
+        }
+        case 0x02: { // chat message
+            EvChat ev;
+            ev.rawJson = buf.readString();
+            ev.position = uint8_t(buf.readI8());
+            JsonValue j = jsonParse(ev.rawJson);
+            ev.plain = chatComponentToPlain(j);
+            queueEvent(ev);
+            break;
+        }
+        case 0x03: { // time update
+            EvTimeUpdate ev;
+            ev.age = buf.readI64();
+            ev.timeOfDay = buf.readI64();
+            queueEvent(ev);
+            break;
+        }
+        case 0x05: { // spawn position
+            auto p = buf.readPosition();
+            queueEvent(EvSpawnPos{p.x, p.y, p.z});
+            break;
+        }
+        case 0x06: { // update health
+            EvHealth ev;
+            ev.health = buf.readF32();
+            ev.food = buf.readVarint();
+            buf.readF32(); // saturation
+            queueEvent(ev);
+            break;
+        }
+        case 0x07: { // respawn
+            EvRespawn ev;
+            ev.dimension = buf.readI32();
+            buf.readU8(); // difficulty
+            ev.gameMode = buf.readU8();
+            ev.levelType = buf.readString();
+            queueEvent(ev);
+            break;
+        }
+        case 0x08: { // player position & look
+            EvTeleport ev;
+            ev.x = buf.readF64();
+            ev.y = buf.readF64();
+            ev.z = buf.readF64();
+            ev.yaw = buf.readF32();
+            ev.pitch = buf.readF32();
+            ev.flags = buf.readI8();
+            queueEvent(ev);
+            break;
+        }
+        case 0x09: { // held item change (server-initiated)
+            EvHeldSlot ev;
+            ev.slot = buf.readI8();
+            queueEvent(ev);
+            break;
+        }
+        case 0x21: { // chunk data
+            EvChunkData ev;
+            if (parseChunkData(buf, ev)) {
+                if (ev.chunk)
+                    queueEvent(std::move(ev));
+                else
+                    queueEvent(EvChunkUnload{unloadCx_, unloadCz_});
+            } else {
+                LOG_WARN("failed to decode chunk packet");
+            }
+            break;
+        }
+        case 0x22: { // multi block change
+            EvMultiBlockChange ev;
+            ev.cx = buf.readI32();
+            ev.cz = buf.readI32();
+            int32_t count = buf.readVarint();
+            for (int32_t i = 0; i < count && buf.remaining() >= 10; i++) {
+                uint8_t hpos = buf.readU8();
+                uint8_t y = buf.readU8();
+                uint32_t packed = uint32_t(buf.readVarint());
+                ev.records.push_back({uint8_t(hpos >> 4), y, uint8_t(hpos & 0xF), packed});
+            }
+            queueEvent(std::move(ev));
+            break;
+        }
+        case 0x23: { // block change
+            auto p = buf.readPosition();
+            uint32_t packed = uint32_t(buf.readVarint());
+            queueEvent(EvBlockChange{p.x, p.y, p.z, packed});
+            break;
+        }
+        case 0x26: { // map chunk bulk
+            bool skyLight = buf.readU8() != 0;
+            int32_t count = buf.readVarint();
+            struct Meta { int32_t x, z; uint16_t mask; };
+            std::vector<Meta> metas;
+            metas.reserve(size_t(count));
+            for (int32_t i = 0; i < count; i++) {
+                Meta m;
+                m.x = buf.readI32();
+                m.z = buf.readI32();
+                m.mask = buf.readU16();
+                metas.push_back(m);
+            }
+            std::vector<uint8_t> blob(buf.remaining());
+            if (!blob.empty()) std::memcpy(blob.data(), buf.peekRaw(blob.size()), blob.size());
+
+            size_t offset = 0;
+            for (const Meta& m : metas) {
+                auto chunk = std::make_shared<Chunk>(m.x, m.z);
+                for (int sy = 0; sy < 16; sy++) {
+                    if (!(m.mask & (1 << sy))) continue;
+                    if (offset + SECTION_BYTES > blob.size()) {
+                        LOG_WARN("bulk chunk data truncated");
+                        break;
+                    }
+                    auto sec = std::make_unique<Chunk::Section>();
+                    std::memcpy(sec->ids, blob.data() + offset, 4096);
+                    offset += 4096;
+                    std::memcpy(sec->meta, blob.data() + offset, 2048);
+                    offset += 2048;
+                    std::memcpy(sec->light, blob.data() + offset, 2048);
+                    offset += 2048;
+                    // merge block+sky light into one nibble array
+                    const uint8_t* sky = blob.data() + offset;
+                    offset += 2048;
+                    for (size_t i = 0; i < 2048; i++) {
+                        uint8_t bl = sec->light[i], sl = sky[i];
+                        sec->light[i] = uint8_t(((bl >> 4) > (sl >> 4) ? (bl >> 4) : (sl >> 4)) << 4 |
+                                                ((bl & 0xF) > (sl & 0xF) ? (bl & 0xF) : (sl & 0xF)));
+                    }
+                    (void)skyLight;
+                    chunk->sections[sy] = std::move(sec);
+                }
+                EvChunkData ev;
+                ev.chunk = std::move(chunk);
+                queueEvent(std::move(ev));
+            }
+            break;
+        }
+        case 0x38: { // player list item — parse add/remove lazily (names only)
+            int32_t action = buf.readVarint();
+            int32_t count = buf.readVarint();
+            for (int32_t i = 0; i < count; i++) {
+                std::string uuid = buf.readString();
+                if (action == 0) {
+                    std::string name = buf.readString();
+                    // properties array
+                    int32_t props = buf.readVarint();
+                    for (int32_t p = 0; p < props; p++) {
+                        buf.readString();
+                        buf.readString();
+                        if (buf.remaining() >= 1 && buf.peekU8()) {
+                            buf.readU8();
+                            buf.readString();
+                        } else if (buf.remaining() >= 1) {
+                            buf.readU8();
+                        }
+                    }
+                    queueEvent(EvPlayerList{true, name, uuid});
+                } else if (action == 4) {
+                    queueEvent(EvPlayerList{false, "", uuid});
+                } else {
+                    break; // gamemode/latency/displayname: shapes differ; bail out of this packet
+                }
+            }
+            break;
+        }
+        case 0x3F: { // plugin message
+            std::string channel = buf.readString();
+            std::string data(reinterpret_cast<const char*>(buf.peekRaw(buf.remaining())), buf.remaining());
+            if (channel == "MC|Brand" && !data.empty()) {
+                try {
+                    ByteBuffer b(std::vector<uint8_t>(data.begin() + 1, data.end()));
+                    serverBrand_ = b.readString();
+                    queueEvent(EvBrand{serverBrand_});
+                } catch (const ProtocolError&) {
+                }
+            }
+            break;
+        }
+        case 0x40: { // kick disconnect
+            std::string reason = buf.readString();
+            std::string plain = chatComponentToPlain(jsonParse(reason));
+            LOG_INFO("kicked: %s", plain.c_str());
+            queueEvent(EvDisconnected{"kicked: " + (plain.empty() ? reason : plain)});
+            shutdownFlag_.store(true);
+            break;
+        }
+        case 0x46: { // set compression in play state (1.8 quirk)
+            compressionThreshold_ = buf.readVarint();
+            LOG_INFO("compression updated in play state, threshold=%d", compressionThreshold_);
+            break;
+        }
+        default:
+            break; // unknown packet: payload fully consumed by frame handling
+    }
+}
+
+bool McClient::parseChunkData(ByteBuffer& buf, EvChunkData& out) {
+    int32_t cx = buf.readI32();
+    int32_t cz = buf.readI32();
+    bool groundUp = buf.readU8() != 0;
+    uint16_t mask = buf.readU16();
+    // 1.8 unload marker: groundUp=true with empty mask
+    if (groundUp && mask == 0) {
+        unloadCx_ = cx;
+        unloadCz_ = cz;
+        out.chunk = nullptr;
+        return true;
+    }
+    int32_t blobLen = buf.readVarint();
+    if (blobLen < 0 || blobLen > MAX_CHUNK_BLOB || buf.remaining() < size_t(blobLen)) {
+        LOG_WARN("chunk blob length invalid (%d, have %zu)", blobLen, buf.remaining());
+        return false;
+    }
+    const uint8_t* blob = buf.peekRaw(size_t(blobLen));
+
+    // 1.8: chunk data array is individually zlib-compressed
+    std::vector<uint8_t> data;
+    if (!zlibInflate(blob, size_t(blobLen), data)) {
+        LOG_WARN("chunk inflate failed");
+        return false;
+    }
+
+    auto chunk = std::make_shared<Chunk>(cx, cz);
+    size_t offset = 0;
+    for (int sy = 0; sy < 16; sy++) {
+        if (!(mask & (1 << sy))) continue;
+        if (offset + SECTION_BYTES > data.size()) {
+            LOG_WARN("chunk section data truncated (sy=%d)", sy);
+            return false;
+        }
+        auto sec = std::make_unique<Chunk::Section>();
+        std::memcpy(sec->ids, data.data() + offset, 4096);
+        offset += 4096;
+        std::memcpy(sec->meta, data.data() + offset, 2048);
+        offset += 2048;
+        std::memcpy(sec->light, data.data() + offset, 2048);
+        offset += 2048;
+        const uint8_t* sky = data.data() + offset;
+        offset += 2048;
+        for (size_t i = 0; i < 2048; i++) {
+            uint8_t bl = sec->light[i], sl = sky[i];
+            sec->light[i] = uint8_t(((bl >> 4) > (sl >> 4) ? (bl >> 4) : (sl >> 4)) << 4 |
+                                    ((bl & 0xF) > (sl & 0xF) ? (bl & 0xF) : (sl & 0xF)));
+        }
+        chunk->sections[sy] = std::move(sec);
+    }
+    if (groundUp) {
+        if (offset + 256 <= data.size()) {
+            std::memcpy(chunk->biomes, data.data() + offset, 256);
+            chunk->hasBiomes = true;
+            offset += 256;
+        }
+    }
+    (void)offset;
+    out.chunk = std::move(chunk);
+    return true;
+}
+
+// ---------------------------------------------------------------- status ping
+
+bool McClient::pingServer(const std::string& host, uint16_t port, std::string& jsonOut,
+                          long long& latencyMs, std::string& err) {
+    TcpSocket sock;
+    if (!sock.connect(host, port, 5)) {
+        err = "connect failed";
+        return false;
+    }
+    auto sendFrame = [&](ByteBuffer& frame) { return sock.sendAll(frame.data.data(), frame.data.size()); };
+
+    // handshake, next state 1 — exact frame length
+    ByteBuffer payload;
+    payload.writeVarint(0x00); // handshake packet id
+    payload.writeVarint(MC_PROTOCOL_VERSION);
+    payload.writeString(host);
+    payload.writeU16(port);
+    payload.writeVarint(1);
+    ByteBuffer hs;
+    hs.writeVarint(int32_t(payload.size()));
+    hs.data.insert(hs.data.end(), payload.data.begin(), payload.data.end());
+    if (!sendFrame(hs)) { err = "handshake send failed"; return false; }
+
+    ByteBuffer req;
+    req.writeVarint(1);
+    req.writeVarint(0x00);
+    if (!sendFrame(req)) { err = "request send failed"; return false; }
+
+    // read response frame
+    ByteBuffer acc;
+    auto recvMore = [&](int timeoutMs) -> bool {
+        uint8_t tmp[4096];
+        int n = sock.recvSome(tmp, sizeof(tmp), timeoutMs);
+        if (n <= 0) return false;
+        acc.data.insert(acc.data.end(), tmp, tmp + n);
+        return true;
+    };
+    int32_t len = 0;
+    while (true) {
+        try {
+            acc.readPos = 0;
+            len = acc.readVarint();
+            break;
+        } catch (const ProtocolError&) {
+            acc.readPos = 0;
+            if (!recvMore(5000)) { err = "no status response"; return false; }
+        }
+    }
+    if (len < 1 || len > MAX_FRAME) { err = "bad status length"; return false; }
+    while (acc.remaining() < size_t(len))
+        if (!recvMore(5000)) { err = "truncated status"; return false; }
+    acc.seekRead(size_t(acc.size()) - acc.remaining());
+    int32_t id = acc.readVarint();
+    if (id != 0x00) { err = "unexpected status packet"; return false; }
+    jsonOut = acc.readString();
+
+    // ping/pong for latency
+    ByteBuffer ping;
+    ping.writeVarint(9);
+    ping.writeVarint(0x01);
+    auto now = std::chrono::steady_clock::now().time_since_epoch().count();
+    ping.writeI64(int64_t(now));
+    if (!sendFrame(ping)) { err = "ping send failed"; return false; }
+
+    // read pong (any frame with id 0x01)
+    acc.clear();
+    auto start = std::chrono::steady_clock::now();
+    while (true) {
+        if (std::chrono::steady_clock::now() - start > std::chrono::seconds(5)) {
+            err = "pong timeout";
+            return false;
+        }
+        try {
+            acc.readPos = 0;
+            int32_t l2 = acc.readVarint();
+            if (acc.remaining() < size_t(l2)) { acc.readPos = 0; }
+            else {
+                ByteBuffer f;
+                f.data.assign(acc.data.begin() + acc.readPos,
+                              acc.data.begin() + acc.readPos + size_t(l2));
+                int32_t id2 = f.readVarint();
+                if (id2 == 0x01) {
+                    int64_t nonce = f.readI64();
+                    latencyMs = static_cast<long long>((int64_t(now) - nonce) / 1000000);
+                    latencyMs = latencyMs < 0 ? -latencyMs : latencyMs;
+                    return true;
+                }
+                acc.clear();
+            }
+        } catch (const ProtocolError&) {
+            acc.readPos = 0;
+        }
+        if (!recvMore(1000)) { /* keep waiting until deadline */ }
+    }
+}
+
+} // namespace mcpp

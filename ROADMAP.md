@@ -1,0 +1,54 @@
+# ROADMAP — مسیر کامل شدن «هر قابلیت ماینکرفت» در MineCraft-1.8.9-CPP
+
+این سند نقشه راه نسخه‌های بعدی است. هر فاز روی اسکلت موجود رشد می‌کند و به ترتیب اولویت مرتب شده است. MVP فعلی (فاز 0) شامل اتصال سرور، رندر chunk، فیزیک، چت، هات‌بار و F3 است.
+
+## فاز 1 — تجربه بازی چندنفره پایه
+- **رندر بازیکنان دیگر:** پکت‌های `named_entity_spawn (0x0C)` / `entity_teleport (0x18)` / `rel_entity_move (0x15)` / `entity_destroy (0x13)`؛ مدل بلاکی-شکل (steve from boxes) با تکسچر skin دانلود‌شده از sessionserver (فقط URL های رسمی Mojang)؛ انیمیشن swing با `animation (0x0B)`.
+- **Tab list کامل:** `player_info (0x38)` با ping و gamemode هر بازیکن + رندر Tab.
+- **Mining واقعی:** جدول hardness بلاک‌ها + پیشرفت mining با `block_break_animation (0x25)`؛ نگه‌داشتن کلیک چپ با تایمر بر اساس hardness و وضعیت tool.
+- **Inventory پایه:** `window_items (0x30)` / `set_slot (0x2F)` برای نگهداری آیتم‌های هات‌بار و رندر آیکن واقعی به‌جای پالت ثابت؛ کلیک راست با آیتم واقعی (slot کامل به‌جای -1).
+- **Respawn/Death screen:** صفحه مرگ + دکمه respawn با `client_command`.
+
+## فاز 2 — دنیا و بلوک‌ها
+- **اشکال غیرمکعبی:** slabs، stairs، carpet، snow_layer، fence، pane، door، trapdoor، farmland، chest (collision + meshing بر اساس meta).
+- **بلاک‌های بافت‌دار متادار کامل:** rotation برای log/pumpkin/furnace با meta جهت؛ double_plant بالا/پایین؛ block entity textures (`tile_entity_data 0x35` برای chest/sign/...).
+- **نور بازمحاسبه‌شده:** انتشار نور هنگام تغییر بلاک (الگوریتم flood-fill vanilla) تا تغییر بلاک‌ها فوراً نور همسایه را اصلاح کند.
+- **بایوم‌سنجی:** رنگ تطبیقی grass/leaves بر اساس biome از آرایه biome + جدول رنگ 1.8.
+- **آسمان داینامیک:** چرخه شب/روز از `time_update`، رنگ sky/fog متغیر، خورشید/ماه، ستاره، ابرها.
+
+## فاز 3 — انتیتی‌ها و جنگ
+- همه انواع spawn (`spawn_entity 0x0E`، `spawn_entity_living 0x0F`، `exp_orb 0x11`، weather 0x2C) + رندر مدل (box-first، بعد model system مشابه ModelBox/Renderer)
+- `entity_metadata (0x1C)` برای حالت‌ها (babe sheep، بلاک در دست zombie و...)
+- combat: `use_entity (0x02)` attack با hit-vector، knockback، جزئیات انیمیشن
+- projectile ها (arrow، snowball) با مسیر فیزیک
+- item frame، armor stand، minecart/boat سوار‌شدن (`attach_entity`, `steer_vehicle`)
+
+## فاز 4 — UI کامل بازی
+- **Inventory/Crafting:** windows (chest، crafting table، furnace، enchanting) با drag&drop ماوس، `window_click (0x0E)` و `transaction (0x0F)` handshake؛ crafting recipes محلی
+- **Pause menu / Options:** فاصله رندر، FOV، sensitivity، GUI scale، fullscreen (F11)، keybind remap
+- **Scoreboard/Teams:** `scoreboard_* (0x3B-0x3E)` sidebar و above-head
+- **Title/Bossbar/ActionBar:** `title (0x45)` و `chat position 2`
+- **نقشه (map item):** `map (0x34)` رندر روی canvas
+- **Sign editing:** `open_sign_entity (0x36)` + `update_sign (0x12)`
+
+## فاز 5 — صدا و جلوه‌ها
+- **صدا:** OpenAL (مثل vanilla) با `named_sound_effect (0x29)` و `world_event (0x28)`؛ جدول نگاشت event→sound
+- **Particles:** `world_particles (0x2A)` + سیستم particle سمت کلاینت (بلاک‌شکستن، splash و...)
+- **افکت‌های entity:** `entity_effect (0x1D)` (پوشش رنگ، invisible)، `explosion (0x27)` با particle و shake
+
+## فاز 6 — محتوای سرورمحور و تکمیلی
+- weather (rain/thunder از game_state 0x2B + world_event)
+- statistics (`statistics 0x37`)، achievements toast
+- آیتم‌های NBT کامل (enchants، lore، display name) + tooltip
+- worlds متعدد/respawn بین dimension ها (`respawn 0x07` با سوآپ کامل chunk ها)
+- resource pack سرور (`resource_pack_send 0x48`): دانلود zip سرور و اعمال موقت
+
+## فاز 7 — کیفیت و پلتفرم
+- آنلاین‌مود: Yggdrasil authenticate + `encryption_begin` (AES/CFB8 + shared secret) — نیاز به حساب واقعی کاربر؛ بعد از آن join به هر سرور vanilla ممکن می‌شود
+- BungeeCord/Velocity compatibility (brand، forwarding)
+- بهبود کارایی: greedy meshing اختیاری، multi-thread meshing، frustum per-section tighter، occlusion culling، multithreaded command recording
+- ماک سرور را به fixture های unit-test برای هر پکت تبدیل کن (CI با GitHub Actions)
+- macOS (MoltenVK) + کنترلر گیم‌پد + تورکش ترجمه کامل فارسی UI
+
+## خارج از نقشه راه (عمداً)
+- هرگونه کپی از کد، تکسچر یا صدای Mojang — همه چیز clean-room از مستندات عمومی (protocol specs) نوشته می‌شود.
