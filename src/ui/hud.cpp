@@ -12,6 +12,60 @@ void Hud::addChat(const std::string& text, double now) {
     while (lines_.size() > 100) lines_.pop_front();
 }
 
+void Hud::playerJoined(const std::string& name, const std::string& uuid) {
+    auto it = tabIndex_.find(uuid);
+    if (it != tabIndex_.end()) {
+        if (it->second < tabList_.size()) tabList_[it->second].name = name;
+        return;
+    }
+    PlayerListEntry e;
+    e.name = name;
+    e.uuid = uuid;
+    tabList_.push_back(e);
+    tabIndex_[uuid] = tabList_.size() - 1;
+}
+
+void Hud::playerLeft(const std::string& uuid) {
+    auto it = tabIndex_.find(uuid);
+    if (it == tabIndex_.end()) return;
+    size_t idx = it->second;
+    if (idx < tabList_.size()) {
+        tabList_.erase(tabList_.begin() + idx);
+        tabIndex_.clear();
+        for (size_t i = 0; i < tabList_.size(); i++) tabIndex_[tabList_[i].uuid] = i;
+    }
+}
+
+void Hud::setPlayerPing(const std::string& uuid, int ping) {
+    auto it = tabIndex_.find(uuid);
+    if (it != tabIndex_.end() && it->second < tabList_.size())
+        tabList_[it->second].ping = ping;
+}
+
+void Hud::drawPlayerList(UiDrawList& list, TextRenderer& text, Atlas& atlas, int fbW, int fbH,
+                          float guiScale) {
+    if (tabList_.empty()) return;
+    int count = int(tabList_.size());
+    int rows = std::min((fbH / int(guiScale) - 40) / 12, count);
+    if (rows <= 0) return;
+    const float W = 180.0f;
+    float x = fbW / guiScale / 2.0f - W / 2.0f;
+    float y = 20;
+    float h = float(rows) * 12 + 12;
+    list.rect((x - 4) * guiScale, (y - 4) * guiScale, (W + 8) * guiScale, h * guiScale, 0.05f,
+              0.05f, 0.1f, 0.85f, atlas);
+    char header[64];
+    std::snprintf(header, sizeof(header), "Players: %d", count);
+    text.drawText(x, y, header, 0xFFFFFF, true);
+    y += 12;
+    for (int i = 0; i < rows; i++) {
+        const PlayerListEntry& p = tabList_[size_t(i)];
+        char line[96];
+        std::snprintf(line, sizeof(line), "%s (%d ms)", p.name.c_str(), p.ping);
+        text.drawText(x, y + i * 12, line, 0xFFFFFF, true);
+    }
+}
+
 void Hud::draw(UiDrawList& list, TextRenderer& text, Atlas& atlas, int fbW, int fbH,
                float guiScale, double now, const F3Info& info) {
     (void)fbW;
@@ -66,7 +120,7 @@ void Hud::draw(UiDrawList& list, TextRenderer& text, Atlas& atlas, int fbW, int 
     list.rect(cx - th / 2, cy - len, th, len * 2, 1, 1, 1, 0.75f, atlas);
 
     // ---- health (survival servers) ----
-    if (info.gameMode == 0 && health_ < 20.0f) {
+    if (info.gameMode == 0) {
         int hearts = int(std::ceil(health_ / 2.0f));
         for (int i = 0; i < 10; i++) {
             float hx = hbX + i * 8 + 1;
@@ -79,6 +133,35 @@ void Hud::draw(UiDrawList& list, TextRenderer& text, Atlas& atlas, int fbW, int 
             }
             list.rect(hx * guiScale, hy * guiScale, 7 * guiScale, 7 * guiScale, r, g, b, a,
                       atlas);
+        }
+        // ---- hunger (right side, mirrored like vanilla) ----
+        int drumsticks = int(std::ceil(food_ / 2.0f));
+        for (int i = 0; i < 10; i++) {
+            float hx = hbX + HOTBAR_W - 8 - i * 8;
+            float hy = hbY - 11;
+            float r = 0, g = 0, b = 0, a = 0.25f;
+            if (i < drumsticks) {
+                bool half = float(i + 1) > food_ / 2.0f + 0.001f;
+                r = 0.55f; g = 0.35f; b = 0.1f;
+                a = half ? 0.6f : 0.95f;
+            }
+            list.rect(hx * guiScale, hy * guiScale, 7 * guiScale, 7 * guiScale, r, g, b, a,
+                      atlas);
+        }
+        // ---- experience bar (just above the hotbar) ----
+        float xpY = hbY - 4;
+        list.rect((hbX + 1) * guiScale, xpY * guiScale, (HOTBAR_W - 2) * guiScale,
+                  3 * guiScale, 0.1f, 0.1f, 0.1f, 0.8f, atlas);
+        float w = (HOTBAR_W - 2) * std::clamp(xpBar_, 0.0f, 1.0f);
+        if (w > 0)
+            list.rect((hbX + 1) * guiScale, xpY * guiScale, w * guiScale, 3 * guiScale, 0.2f,
+                      0.8f, 0.2f, 0.95f, atlas);
+        if (xpLevel_ > 0) {
+            char lvl[8];
+            std::snprintf(lvl, sizeof(lvl), "%d", xpLevel_);
+            float lw = text.measureText(lvl);
+            float lx = fbW / guiScale / 2.0f;
+            text.drawText(lx - lw / 2 + 1, xpY - 11, lvl, 0x80FF20, true);
         }
     }
 
@@ -127,7 +210,13 @@ void Hud::draw(UiDrawList& list, TextRenderer& text, Atlas& atlas, int fbW, int 
         for (int i = 0; i < n; i++) w = std::max(w, text.measureText(l[i]));
         list.rect(0, 0, (w + 8) * guiScale, float(n) * 10 * guiScale + 4, 0, 0, 0, 0.45f, atlas);
         for (int i = 0; i < n; i++) text.drawText(4, 2 + i * 10, l[i], 0xFFFFFF, true);
+        char ent[64];
+        std::snprintf(ent, sizeof(ent), "entities tracked %d", info.entitiesTracked);
+        text.drawText(4, 2 + n * 10 + 2, ent, 0xFFFFFF, true);
     }
+
+    // ---- TAB player list (hold Tab) ----
+    if (tabOpen) drawPlayerList(list, text, atlas, fbW, fbH, guiScale);
 }
 
 } // namespace mcpp

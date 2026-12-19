@@ -242,6 +242,36 @@ class Server:
                 self.send_packet(0x21, payload)
         print("MOCK world sent (9 chunks)", flush=True)
 
+        # ---- entity/feature sequence for the client's new systems ----
+        other_uuid = bytes.fromhex("abcdefab1234567890abcdefabcdefab")
+        # spawn player "Alex" 3 blocks away (id 100)
+        self.send_packet(0x0C, varint(100) + other_uuid +
+                         struct.pack(">iii", int(11.5 * 32), int(4 * 32), int(11.5 * 32)) +
+                         bytes([0, 0]) + struct.pack(">h", -1) + b"\x7f")
+        # spawn a zombie (living, id 101, type 54) nearby
+        self.send_packet(0x0F, varint(101) + bytes([54]) +
+                         struct.pack(">iii", int(13.5 * 32), int(4 * 32), int(8.5 * 32)) +
+                         bytes([0, 0, 0]) + struct.pack(">hhh", 0, 0, 0) + b"\x7f")
+        # spawn dropped item (object, id 102, type 1) at spawn
+        self.send_packet(0x0E, varint(102) + bytes([1]) +
+                         struct.pack(">iii", int(8.5 * 32), int(5 * 32), int(8.5 * 32)) +
+                         bytes([0, 0]) + struct.pack(">i", 0))
+        # xp orb (id 103)
+        self.send_packet(0x11, varint(103) + struct.pack(">iii", int(9 * 32), int(5 * 32),
+                                                         int(9 * 32)) + struct.pack(">h", 5))
+        # move Alex (+0.5 x) via rel move
+        self.send_packet(0x15, varint(100) + bytes([16, 0, 0]) + b"\x01")
+        # experience: bar 0.5, level 7, total 120
+        self.send_packet(0x1F, struct.pack(">f", 0.5) + varint(7) + varint(120))
+        # update health to 17.5 / food 18
+        self.send_packet(0x06, struct.pack(">fif", 17.5, 18, 5.0))
+        # player list: add Alex with binary uuid + ping 42
+        self.send_packet(0x38, varint(0) + varint(1) + other_uuid +
+                         varint(len("Alex")) + b"Alex" + varint(0) + varint(0) + varint(42) + b"\x00")
+        # time update: evening (so the client's day/night code runs)
+        self.send_packet(0x03, struct.pack(">qq", 1000, 13000))
+        print("MOCK entity sequence sent (player/zombie/item/orb/xp/health/tab)", flush=True)
+
         # ---- play loop ----
         got_chat = None
         got_dig = None
@@ -251,6 +281,7 @@ class Server:
         pos_count = 0
         keepalive_sent = []
         keepalive_echoed = set()
+        entity_destroy_sent = False
         start = time.time()
         self.conn.settimeout(1.0)
         try:
@@ -318,6 +349,13 @@ class Server:
                 else:
                     print(f"MOCK ignoring packet id 0x{pid:02X}", flush=True)
 
+                # entity lifecycle: destroy zombie + orb after 4 seconds
+                elapsed = time.time() - start
+                if elapsed > 4 and not entity_destroy_sent:
+                    entity_destroy_sent = True
+                    self.send_packet(0x13, varint(2) + varint(101) + varint(103))
+                    print("MOCK destroy sent (zombie+orb)", flush=True)
+
                 done = (got_chat is not None and got_dig is not None and got_place is not None
                         and got_settings and len(keepalive_echoed) >= 2)
                 if done and time.time() - start > 6:
@@ -349,6 +387,7 @@ class Server:
         check("place", got_place is not None)
         check("settings", got_settings)
         check("brand", got_brand == "MineCraft-CPP")
+        check("entity_destroy", entity_destroy_sent)
         ok = all(v for k, v in self.acks.items())
         print("MOCK-TEST-%s" % ("OK" if ok else "FAIL"), flush=True)
 

@@ -98,6 +98,7 @@ set(MCPP_SOURCES
     src/net/zlib.cpp
     src/net/mcclient.cpp
     src/world/blocks.cpp
+    src/world/entities.cpp
     src/world/world.cpp
     src/physics/player.cpp
     src/render/atlas.cpp

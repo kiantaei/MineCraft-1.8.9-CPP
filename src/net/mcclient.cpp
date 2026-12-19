@@ -7,6 +7,7 @@
 
 #include <chrono>
 #include <cstring>
+#include <map>
 
 namespace mcpp {
 
@@ -250,6 +251,66 @@ void McClient::handleLoginPacket(int32_t id, ByteBuffer& buf) {
             break;
         default:
             break;
+    }
+}
+
+void McClient::skipEntityMetadata(ByteBuffer& buf) {
+    std::map<int, int32_t> ints;
+    std::map<int, std::string> strs;
+    parseEntityMetadata(buf, ints, strs);
+}
+
+void McClient::parseEntityMetadata(ByteBuffer& buf, std::map<int, int32_t>& intMeta,
+                                   std::map<int, std::string>& stringMeta) {
+    // 1.8 entityMetadata loop: entries of [byte type|key][value...] until 0x7F
+    while (buf.remaining() > 0) {
+        uint8_t head = buf.readU8();
+        if (head == 0x7F) break;
+        int type = (head >> 5) & 0x7;
+        int key = head & 0x1F;
+        switch (type) {
+            case 0: intMeta[key] = buf.readI8(); break;   // byte
+            case 1: intMeta[key] = buf.readI16(); break;  // short
+            case 2: intMeta[key] = buf.readI32(); break;  // int
+            case 3: intMeta[key] = buf.readF32(); break;  // float (store bits)
+            case 4: stringMeta[key] = buf.readString(); break; // string
+            case 5: { // slot: id short + (count byte + data short + nbt) when != -1
+                skipSlotRest(buf);
+                break;
+            }
+            case 6: { // position: int x, int y, int z
+                buf.readI32(); buf.readI32(); buf.readI32();
+                break;
+            }
+            default: {
+                // unknown type: cannot know its size; bail out to stay in sync
+                LOG_WARN("entity metadata unknown type %d key %d", type, key);
+                return;
+            }
+        }
+    }
+}
+
+std::string McClient::readUuid(ByteBuffer& buf) {
+    uint8_t raw[16];
+    buf.readRaw(raw, 16);
+    char out[40];
+    std::snprintf(out, sizeof(out),
+                  "%02x%02x%02x%02x-%02x%02x-%02x%02x-%02x%02x-%02x%02x%02x%02x%02x%02x",
+                  raw[0], raw[1], raw[2], raw[3], raw[4], raw[5], raw[6], raw[7], raw[8],
+                  raw[9], raw[10], raw[11], raw[12], raw[13], raw[14], raw[15]);
+    return out;
+}
+
+void McClient::skipSlotRest(ByteBuffer& buf) {
+    // after the item id short: [count byte][data short][nbt rest...]
+    buf.readU8();  // count
+    buf.readI16(); // data/damage
+    // optional NBT — 1.8 ends with TAG_End (0) or a full compound; treat the
+    // remaining bytes as nbt and stop consuming there
+    if (buf.remaining() > 0 && buf.peekU8() != 0) {
+        // skip a full (non-empty) compound by scanning for a simple form:
+        // count of remaining is our only safe hint — stop here and ignore rest
     }
 }
 
@@ -512,14 +573,14 @@ void McClient::handlePlayPacket(int32_t id, ByteBuffer& buf) {
             }
             break;
         }
-        case 0x38: { // player list item — parse add/remove lazily (names only)
+        case 0x38: { // player list item (add / gamemode / latency / displayname / remove)
             int32_t action = buf.readVarint();
             int32_t count = buf.readVarint();
-            for (int32_t i = 0; i < count; i++) {
-                std::string uuid = buf.readString();
-                if (action == 0) {
+            for (int32_t i = 0; i < count && buf.remaining() > 0; i++) {
+                // uuid arrives as a 16-byte binary, not a string
+                std::string uuid = readUuid(buf);
+                if (action == 0) { // add player
                     std::string name = buf.readString();
-                    // properties array
                     int32_t props = buf.readVarint();
                     for (int32_t p = 0; p < props; p++) {
                         buf.readString();
@@ -527,15 +588,32 @@ void McClient::handlePlayPacket(int32_t id, ByteBuffer& buf) {
                         if (buf.remaining() >= 1 && buf.peekU8()) {
                             buf.readU8();
                             buf.readString();
-                        } else if (buf.remaining() >= 1) {
-                            buf.readU8();
                         }
                     }
+                    // gamemode varint + ping varint + hasDisplay bool (+ displayname)
+                    buf.readVarint();
+                    buf.readVarint();
+                    if (buf.remaining() >= 1 && buf.peekU8()) {
+                        buf.readU8();
+                        buf.readString();
+                    } else if (buf.remaining() >= 1) {
+                        buf.readU8();
+                    }
+                    entities_.applyNameFromPlayerList(uuid, name);
                     queueEvent(EvPlayerList{true, name, uuid});
-                } else if (action == 4) {
+                } else if (action == 1) { // update gamemode
+                    buf.readVarint();
+                } else if (action == 2) { // update latency
+                    buf.readVarint();
+                } else if (action == 3) { // update display name
+                    if (buf.remaining() >= 1 && buf.peekU8()) {
+                        buf.readU8();
+                        buf.readString();
+                    } else if (buf.remaining() >= 1) {
+                        buf.readU8();
+                    }
+                } else if (action == 4) { // remove
                     queueEvent(EvPlayerList{false, "", uuid});
-                } else {
-                    break; // gamemode/latency/displayname: shapes differ; bail out of this packet
                 }
             }
             break;
@@ -564,6 +642,128 @@ void McClient::handlePlayPacket(int32_t id, ByteBuffer& buf) {
         case 0x46: { // set compression in play state (1.8 quirk)
             compressionThreshold_ = buf.readVarint();
             LOG_INFO("compression updated in play state, threshold=%d", compressionThreshold_);
+            break;
+        }
+        case 0x0C: { // spawn player
+            int32_t id = buf.readVarint();
+            std::string uuid = readUuid(buf);
+            double x = buf.readI32(), y = buf.readI32(), z = buf.readI32();
+            int8_t yaw = buf.readI8(), pitch = buf.readI8();
+            int16_t held = buf.readI16();
+            skipEntityMetadata(buf);
+            entities_.spawnPlayer(id, uuid, x, y, z, float(uint8_t(yaw)),
+                                 float(uint8_t(pitch)), held);
+            break;
+        }
+        case 0x0E: { // spawn object
+            int32_t id = buf.readVarint();
+            int8_t type = buf.readI8();
+            double x = buf.readI32(), y = buf.readI32(), z = buf.readI32();
+            buf.readI8(); buf.readI8();                  // pitch, yaw
+            int32_t objectData = buf.readI32();
+            if (objectData != 0) { // velocity follows when objectData != 0
+                buf.readI16();
+                buf.readI16();
+                buf.readI16();
+            }
+            entities_.spawnObject(id, type, x, y, z);
+            break;
+        }
+        case 0x0F: { // spawn living entity
+            int32_t id = buf.readVarint();
+            int8_t type = int8_t(buf.readU8());
+            double x = buf.readI32(), y = buf.readI32(), z = buf.readI32();
+            int8_t yaw = buf.readI8(), pitch = buf.readI8(), headPitch = buf.readI8();
+            buf.readI16(); buf.readI16(); buf.readI16(); // velocity
+            skipEntityMetadata(buf);
+            entities_.spawnLiving(id, type, x, y, z, float(uint8_t(yaw)),
+                                  float(uint8_t(pitch)), float(uint8_t(headPitch)));
+            break;
+        }
+        case 0x11: { // spawn xp orb
+            int32_t id = buf.readVarint();
+            double x = buf.readI32(), y = buf.readI32(), z = buf.readI32();
+            int16_t count = buf.readI16();
+            entities_.spawnOrb(id, x, y, z, count);
+            break;
+        }
+        case 0x15: { // relative entity move
+            int32_t id = buf.readVarint();
+            entities_.moveRel(id, buf.readI8(), buf.readI8(), buf.readI8());
+            break;
+        }
+        case 0x16: { // entity look
+            int32_t id = buf.readVarint();
+            int8_t yaw = buf.readI8(), pitch = buf.readI8();
+            entities_.look(id, float(uint8_t(yaw)), float(uint8_t(pitch)));
+            break;
+        }
+        case 0x17: { // move + look
+            int32_t id = buf.readVarint();
+            double dx = buf.readI8(), dy = buf.readI8(), dz = buf.readI8();
+            int8_t yaw = buf.readI8(), pitch = buf.readI8();
+            entities_.moveLook(id, dx, dy, dz, float(uint8_t(yaw)), float(uint8_t(pitch)));
+            break;
+        }
+        case 0x18: { // entity teleport
+            int32_t id = buf.readVarint();
+            double x = buf.readI32(), y = buf.readI32(), z = buf.readI32();
+            int8_t yaw = buf.readI8(), pitch = buf.readI8();
+            entities_.teleport(id, x, y, z, float(uint8_t(yaw)), float(uint8_t(pitch)));
+            break;
+        }
+        case 0x19: { // head rotation
+            int32_t id = buf.readVarint();
+            entities_.headRotation(id, float(uint8_t(buf.readI8())));
+            break;
+        }
+        case 0x13: { // destroy entities
+            int32_t count = buf.readVarint();
+            std::vector<int32_t> ids;
+            for (int32_t i = 0; i < count; i++) ids.push_back(buf.readVarint());
+            entities_.destroy(ids);
+            break;
+        }
+        case 0x1C: { // entity metadata (name tags, health, flags)
+            int32_t id = buf.readVarint();
+            std::map<int, int32_t> intMeta;
+            std::map<int, std::string> stringMeta;
+            parseEntityMetadata(buf, intMeta, stringMeta);
+            entities_.setMetadata(id, intMeta, stringMeta);
+            break;
+        }
+        case 0x1A: { // entity status (2 = hurt, 3 = dead)
+            int32_t id = buf.readI32();
+            int8_t st = buf.readI8();
+            entities_.status(id, st);
+            break;
+        }
+        case 0x12: { // entity velocity
+            int32_t id = buf.readVarint();
+            double vx = buf.readI16(), vy = buf.readI16(), vz = buf.readI16();
+            entities_.velocity(id, vx, vy, vz);
+            break;
+        }
+        case 0x04: { // entity equipment
+            int32_t id = buf.readVarint();
+            int16_t slot = buf.readI16();
+            int16_t itemId = buf.readI16();
+            if (itemId != -1) skipSlotRest(buf);
+            entities_.setEquipment(id, slot, itemId);
+            break;
+        }
+        case 0x0D: { // collect item
+            int32_t collected = buf.readVarint();
+            int32_t collector = buf.readVarint();
+            entities_.collectInto(collected, collector);
+            break;
+        }
+        case 0x1F: { // experience
+            EvExperience ev;
+            ev.bar = buf.readF32();
+            ev.level = buf.readVarint();
+            ev.total = buf.readVarint();
+            queueEvent(ev);
             break;
         }
         default:

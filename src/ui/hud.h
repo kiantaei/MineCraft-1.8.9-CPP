@@ -1,8 +1,9 @@
-// MineCraft-CPP: heads-up display state (hotbar, chat, F3) and drawing
+// MineCraft-CPP: heads-up display state (hotbar, chat, F3, TAB list) and drawing
 #pragma once
 #include "../ui/ui.h"
 
 #include <deque>
+#include <map>
 #include <string>
 #include <vector>
 
@@ -26,20 +27,36 @@ struct F3Info {
     int viewDistance = 8;
     bool onGround = true, inWater = false;
     long long timeOfDay = 0;
+    int entitiesTracked = 0;
+};
+
+struct PlayerListEntry {
+    std::string name;
+    std::string uuid;
+    int ping = 0;
+    int gameMode = 0;
 };
 
 class Hud {
 public:
     void addChat(const std::string& text, double now);
     void setVitals(float health, int food) { health_ = health; food_ = food; }
+    void setExperience(float bar, int level) { xpBar_ = bar; xpLevel_ = level; }
     void selectSlot(int slot) { selected_ = slot; }
     int selectedSlot() const { return selected_; }
+
+    // TAB player list (server-driven)
+    void playerJoined(const std::string& name, const std::string& uuid);
+    void playerLeft(const std::string& uuid);
+    void setPlayerPing(const std::string& uuid, int ping);
+    const std::vector<PlayerListEntry>& playerList() const { return tabList_; }
 
     bool chatOpen = false;
     std::string inputLine;
     std::vector<std::string> chatHistory;
     int historyIndex = -1;
     bool f3 = false;
+    bool tabOpen = false;
 
     void draw(UiDrawList& list, TextRenderer& text, Atlas& atlas, int fbW, int fbH,
               float guiScale, double now, const F3Info& info);
@@ -47,8 +64,14 @@ public:
 private:
     std::deque<ChatLine> lines_;
     float health_ = 20, food_ = 20;
+    float xpBar_ = 0;
+    int xpLevel_ = 0;
     int selected_ = 0;
     double blink_ = 0;
+    std::vector<PlayerListEntry> tabList_;
+    std::map<std::string, size_t> tabIndex_; // uuid -> index in tabList_
+    void drawPlayerList(UiDrawList& list, TextRenderer& text, Atlas& atlas, int fbW, int fbH,
+                        float guiScale);
 };
 
 } // namespace mcpp

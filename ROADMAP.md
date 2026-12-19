@@ -3,8 +3,11 @@
 این سند نقشه راه نسخه‌های بعدی است. هر فاز روی اسکلت موجود رشد می‌کند و به ترتیب اولویت مرتب شده است. MVP فعلی (فاز 0) شامل اتصال سرور، رندر chunk، فیزیک، چت، هات‌بار و F3 است.
 
 ## فاز 1 — تجربه بازی چندنفره پایه
-- **رندر بازیکنان دیگر:** پکت‌های `named_entity_spawn (0x0C)` / `entity_teleport (0x18)` / `rel_entity_move (0x15)` / `entity_destroy (0x13)`؛ مدل بلاکی-شکل (steve from boxes) با تکسچر skin دانلود‌شده از sessionserver (فقط URL های رسمی Mojang)؛ انیمیشن swing با `animation (0x0B)`.
-- **Tab list کامل:** `player_info (0x38)` با ping و gamemode هر بازیکن + رندر Tab.
+- ✅ **سیستم موجودیت‌ها:** `named_entity_spawn (0x0C)` / `entity_teleport (0x18)` / `rel_entity_move (0x15)` / `entity_look (0x16)` / `move_look (0x17)` / `head_rotation (0x19)` / `entity_destroy (0x13)` / `velocity (0x12)` / `equipment (0x04)` / `metadata (0x1C)` / `collect (0x0D)` — با interpolation روان و bob برای آیتم/اورب. (v0.2)
+- ✅ **Tab list:** `player_info (0x38)` کامل (uuid باینری + properties + gamemode + ping) + رندر لیست با Tab. (v0.2)
+- ✅ **HUD کامل:** سلامتی (قلب‌ها)، گرسنگی (drumstick ها)، نوار + سطح تجربه از `update_health (0x06)` و `experience (0x1F)`. (v0.2)
+- ✅ **آسمان شب/روز:** رنگ آسمان و مه از `time_update (0x03)` با چرخه 24000 تیک vanilla. (v0.2)
+- **رندر بازیکنان دیگر:** مدل بلاکی-شکل (steve از باکس‌ها) با skin؛ فعلاً باکس رنگی placeholder رندر می‌شود.
 - **Mining واقعی:** جدول hardness بلاک‌ها + پیشرفت mining با `block_break_animation (0x25)`؛ نگه‌داشتن کلیک چپ با تایمر بر اساس hardness و وضعیت tool.
 - **Inventory پایه:** `window_items (0x30)` / `set_slot (0x2F)` برای نگهداری آیتم‌های هات‌بار و رندر آیکن واقعی به‌جای پالت ثابت؛ کلیک راست با آیتم واقعی (slot کامل به‌جای -1).
 - **Respawn/Death screen:** صفحه مرگ + دکمه respawn با `client_command`.
@@ -14,7 +17,7 @@
 - **بلاک‌های بافت‌دار متادار کامل:** rotation برای log/pumpkin/furnace با meta جهت؛ double_plant بالا/پایین؛ block entity textures (`tile_entity_data 0x35` برای chest/sign/...).
 - **نور بازمحاسبه‌شده:** انتشار نور هنگام تغییر بلاک (الگوریتم flood-fill vanilla) تا تغییر بلاک‌ها فوراً نور همسایه را اصلاح کند.
 - **بایوم‌سنجی:** رنگ تطبیقی grass/leaves بر اساس biome از آرایه biome + جدول رنگ 1.8.
-- **آسمان داینامیک:** چرخه شب/روز از `time_update`، رنگ sky/fog متغیر، خورشید/ماه، ستاره، ابرها.
+- **آسمان داینامیک:** ✅ رنگ متغیر sky/fog از `time_update` (v0.2). باقی‌مانده: خورشید/ماه، ستاره‌ها، ابرها.
 
 ## فاز 3 — انتیتی‌ها و جنگ
 - همه انواع spawn (`spawn_entity 0x0E`، `spawn_entity_living 0x0F`، `exp_orb 0x11`، weather 0x2C) + رندر مدل (box-first، بعد model system مشابه ModelBox/Renderer)

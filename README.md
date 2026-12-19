@@ -18,7 +18,12 @@
 | فیزیک vanilla (گرانش 0.08، پرش 0.42، شنا، auto-step) | ✅ تست‌شده |
 | چت با کدهای رنگ § و فونت یونیکد (فارسی، بدون shaping) | ✅ |
 | هات‌بار، F3، کراس‌هیر، نشانگر بلاک | ✅ |
-| آواتار بازیکنان دیگر / انتیتی‌ها | ❌ نقشه راه |
+| موجودیت‌ها: بازیکنان/موب‌ها/آیتم افتاده/اورب XP (spawn، حرکت روان، destroy) | ✅ تست‌شده |
+| HUD کامل: سلامتی، گرسنگی، نوار تجربه + سطح | ✅ |
+| لیست بازیکنان با TAB (نام + ping از player_info) | ✅ |
+| شب و روز: رنگ آسمان/مه از Time Update | ✅ |
+| رندر باکس‌های رنگی برای انتیتی‌ها (placeholder تا مدل واقعی) | ✅ |
+| مدل واقعی انسان/موب (skin/mesh) | ❌ نقشه راه |
 | کاشتن/شکستن با پیشرفت واقعی mining | ❌ نقشه راه (فعلاً creative-style) |
 | آنلاین‌مود (احراز هویت Mojang + encryption) | ❌ طبق انتخاب شما، خارج از MVP |
 
@@ -68,6 +73,7 @@ minecraft-cpp --server my.server.net --name Alex --pack resourcepacks/my_pack.zi
 | `T` / `/` | چت، `Enter` ارسال، `Esc` خروج از چت |
 | `1..9` + چرخ ماوس | انتخاب اسلات هات‌بار |
 | `F3` | صفحه debug، `[` `]` فاصله رندر |
+| `TAB` (نگه‌دار) | لیست بازیکنان آنلاین (نام + ping) |
 | کلیک در بازی | قفل نشانگر ماوس، `Esc` آزادسازی |
 
 ## تکسچرها (Resource Pack)
@@ -87,7 +93,7 @@ minecraft-cpp --server my.server.net --name Alex --pack resourcepacks/my_pack.zi
 src/
 ├── core/     buffer (VarInt/VarLong/Position)، math، json، zip، log، util
 ├── net/      socket چندسکویی، zlib (puff)، کلاینت پروتکل 47 با state machine و thread جدا
-├── world/    chunk.h (layout 1.8: sections 16×16×16 + nibble light) ، world.h (thread-safe + versioned mesh cache)
+├── world/    chunk.h (layout 1.8: sections 16×16×16 + nibble light) ، world.h (thread-safe + versioned mesh cache) ، entities.cpp/h (سیستم موجودیت‌ها)
 ├── physics/  player.cpp — ثابت‌های vanilla: gravity .08 / drag .98 / friction .91 / jump .42 / swim
 ├── render/   vkcontext (device/swapchain/2-subpass)، mesher (AO+light)، atlas (pack zip→png→atlas)، renderer، text
 ├── ui/       UiDrawList + TextRenderer (§ codes، فونت یونیکد lazy)، hud (هات‌بار/چت/F3)

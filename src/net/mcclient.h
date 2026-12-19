@@ -12,10 +12,15 @@
 
 #include "../core/buffer.h"
 #include "../world/chunk.h"
+#include "../world/entities.h"
 
 namespace mcpp {
 
 constexpr int MC_PROTOCOL_VERSION = 47; // 1.8 / 1.8.8 / 1.8.9
+
+// entity manager owned by the client (filled from its network thread;
+// snapshots read from the main/render thread)
+EntityManager& entities();
 
 // ---------------- events pushed to the game thread ----------------
 struct EvConnected {
@@ -76,6 +81,11 @@ struct EvPlayerList {
     std::string name;
     std::string uuid;
 };
+struct EvExperience {
+    float bar = 0;
+    int32_t level = 0;
+    int32_t total = 0;
+};
 struct EvBrand {
     std::string brand;
 };
@@ -86,7 +96,7 @@ struct EvDisconnected {
 using McEvent = std::variant<EvConnected, EvJoin, EvChat, EvChunkData, EvChunkUnload,
                              EvBlockChange, EvMultiBlockChange, EvTeleport, EvHealth,
                              EvSpawnPos, EvTimeUpdate, EvHeldSlot, EvRespawn,
-                             EvPlayerList, EvBrand, EvDisconnected>;
+                             EvPlayerList, EvExperience, EvBrand, EvDisconnected>;
 
 struct McClientOptions {
     std::string host;
@@ -129,6 +139,8 @@ public:
                            long long& latencyMs, std::string& err);
 
     const McClientOptions& options() const { return opts_; }
+    // entities seen on this connection (thread-safe snapshot API)
+    EntityManager& entityManager() { return entities_; }
 
 private:
     void threadMain();
@@ -138,6 +150,15 @@ private:
     void handlePlayPacket(int32_t id, ByteBuffer& buf);
     void handleLoginPacket(int32_t id, ByteBuffer& buf);
     bool parseChunkData(ByteBuffer& buf, EvChunkData& out);
+    // Parses the trailing entityMetadata loop of 1.8 (ends with 0x7F).
+    void skipEntityMetadata(ByteBuffer& buf);
+    // Full parse: collect int/float-as-int and string entries by key.
+    void parseEntityMetadata(ByteBuffer& buf, std::map<int, int32_t>& intMeta,
+                             std::map<int, std::string>& stringMeta);
+    // Reads one full UUID (16 raw bytes) into "xxxxxxxx-xxxx-..." form.
+    std::string readUuid(ByteBuffer& buf);
+    // Consumes count+data (+optional nbt hint) after a slot's item id.
+    void skipSlotRest(ByteBuffer& buf);
     // Reads one (decompressed) packet frame from the socket; false on error/close.
     bool readNextFrame(ByteBuffer& frame, const char* phase);
 
@@ -164,6 +185,7 @@ private:
     std::string uuid_, serverBrand_;
     bool settingsSent_ = false;
     int32_t unloadCx_ = 0, unloadCz_ = 0; // 1.8 chunk unload marker
+    EntityManager entities_;
 };
 
 } // namespace mcpp

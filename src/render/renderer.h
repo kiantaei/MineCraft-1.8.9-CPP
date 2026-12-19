@@ -4,6 +4,7 @@
 #include "../render/atlas.h"
 #include "../render/vkcontext.h"
 #include "../ui/ui.h"
+#include "../world/entities.h"
 
 #include <cstdint>
 #include <unordered_map>
@@ -24,12 +25,16 @@ public:
     // record world draws (subpass 0). Must be inside beginFrame/endFrame.
     void recordWorld(const Mat4& vp, const Vec3f& camPos, float fogNear, float fogFar,
                      const float skyColor[3]);
+    // record entity boxes (players/mobs/orbs) into the world subpass
+    void recordEntities(const Mat4& vp, const Vec3f& camPos, const std::vector<Entity>& ents,
+                        float now);
     // record UI draws (subpass 1)
     void recordUI(UiDrawList& list, int fbW, int fbH);
 
     Atlas& atlas() { return atlas_; }
     int sectionsDrawn = 0;
     int trisDrawn = 0;
+    int entitiesDrawn = 0;
 
 private:
     struct SectionGpu {
@@ -68,6 +73,8 @@ private:
     std::unordered_map<uint64_t, SectionGpu> meshes_;
     Mat4 lastVp_;
     bool vpValid_ = false;
+    GpuBuffer entityScratch_;   // per-frame vertex upload for entity boxes
+    size_t entityScratchCap_ = 0;
 };
 
 } // namespace mcpp

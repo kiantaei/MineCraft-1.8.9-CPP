@@ -555,6 +555,132 @@ void Renderer::recordWorld(const Mat4& vp, const Vec3f& camPos, float fogNear, f
     }
 }
 
+void Renderer::recordEntities(const Mat4& vp, const Vec3f& camPos,
+                              const std::vector<Entity>& ents, float now) {
+    if (ents.empty()) return;
+    VkCommandBuffer cmd = ctx_->cmd();
+    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, solidPipeline_);
+    entitiesDrawn = 0;
+
+    // per-type body colors (procedural stand-ins until real models/skins)
+    auto bodyColor = [](const Entity& e) -> uint32_t {
+        switch (e.type) {
+            case EntityType::Player: return uint32_t(0x3E5FAF);      // steve-ish blue shirt
+            case EntityType::Living:
+                switch (e.livingType) {
+                    case 50: return 0x4B4B4B;  // creeper
+                    case 51: return 0x2F2F2F;  // skeleton
+                    case 54: return 0x5FAF5F;  // zombie
+                    case 92: return 0x8B5A2B;  // cow
+                    case 93: return 0xE0E0E0;  // chicken
+                    default:  return 0x9A6BB3;  // generic purple-ish mob
+                }
+            case EntityType::Object: return uint32_t(0xD4AF37);       // item gold
+            case EntityType::Orb: return uint32_t(0x7FE830);          // xp green
+            default: return uint32_t(0xFFFFFF);
+        }
+    };
+
+    for (const Entity& e : ents) {
+        if (e.invisible) continue;
+        double ex = e.renderX, ey = e.renderY, ez = e.renderZ;
+        double halfW = 0.3, height = 1.8;
+        if (e.type == EntityType::Object) { // dropped item: small spinning box
+            halfW = 0.15;
+            height = 0.3;
+            ey += 0.15 + 0.05 * std::sin(now * 2.0 + double(e.id)); // bob
+        } else if (e.type == EntityType::Orb) {
+            halfW = 0.125;
+            height = 0.25;
+            ey += 0.125;
+        }
+        // frustum-ish culling: skip very far entities
+        float dx = float(ex) - camPos.x, dz = float(ez) - camPos.z;
+        if (dx * dx + dz * dz > 128.0f * 128.0f) continue;
+
+        uint32_t c = bodyColor(e);
+        float r = ((c >> 16) & 0xFF) / 255.0f;
+        float g = ((c >> 8) & 0xFF) / 255.0f;
+        float b = (c & 0xFF) / 255.0f;
+        float light = e.type == EntityType::Player ? 1.0f : 0.85f;
+
+        // build one cube (12 tris) per entity in the chunk-vertex format
+        ChunkVertex verts[36];
+        int n = 0;
+        AtlasTile white = atlas_.tile("white");
+        float u0 = float(white.u0) + 2, v0 = float(white.v0) + 2;
+        float u1 = float(white.u1) - 2, v1 = float(white.v1) - 2;
+        auto quad = [&](float x0, float y0, float z0, float x1, float y1, float z1, int axis) {
+            // axis: 0 = Y face (top/bottom), 1 = X face, 2 = Z face
+            ChunkVertex q[4];
+            q[0] = {x0, y0, z0, u0, v0, light};
+            q[1] = {x1, y0, z1, u1, v0, light};
+            q[2] = {x1, y1, z1, u1, v1, light};
+            q[3] = {x0, y1, z0, u0, v1, light};
+            if (axis == 1) { q[0].u = u0; q[1].u = u1; }
+            const int idx[6] = {0, 1, 2, 0, 2, 3};
+            for (int i : idx) verts[n++] = q[i];
+        };
+        float x0 = float(ex - halfW), x1 = float(ex + halfW);
+        float y0 = float(ey), y1 = float(ey + height);
+        float z0 = float(ez - halfW), z1 = float(ez + halfW);
+        // top / bottom / 4 sides
+        quad(x0, y1, z0, x1, y1, z1, 0);
+        quad(x0, y0, z0, x1, y0, z1, 0);
+        quad(x1, y0, z0, x1, y1, z1, 1);
+        quad(x0, y0, z0, x0, y1, z1, 1);
+        quad(x0, y0, z1, x1, y1, z1, 2);
+        quad(x0, y0, z0, x1, y1, z0, 2);
+
+        ChunkPush push{};
+        push.mvp = vp;
+        push.offset[0] = 0;
+        push.offset[1] = 0;
+        push.offset[2] = 0;
+        push.camPos[0] = camPos.x;
+        push.camPos[1] = camPos.y;
+        push.camPos[2] = camPos.z;
+        push.fog[0] = 1000.0f;
+        push.fog[1] = 2000.0f;
+        push.fog[2] = 1.0f;
+        push.fog[3] = -1.0f; // entity mode flag: shader tints with sky.rgb
+        push.sky[0] = r;
+        push.sky[1] = g;
+        push.sky[2] = b;
+
+        // reuse the entity scratch buffer (rebuilt every frame)
+        size_t bytes = sizeof(verts);
+        if (entityScratchCap_ < bytes) {
+            if (entityScratch_.buffer) ctx_->destroyBuffer(entityScratch_);
+            entityScratch_ = ctx_->createBuffer(VkDeviceSize(bytes),
+                                                VK_BUFFER_USAGE_VERTEX_BUFFER_BIT,
+                                                VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+                                                    VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+            entityScratchCap_ = entityScratch_.buffer ? bytes : 0;
+        }
+        if (!entityScratch_.buffer) return;
+        void* mapped = nullptr;
+        if (vkMapMemory(ctx_->device(), entityScratch_.memory, 0, VkDeviceSize(bytes), 0,
+                        &mapped) != VK_SUCCESS)
+            return;
+        std::memcpy(mapped, verts, bytes);
+        vkUnmapMemory(ctx_->device(), entityScratch_.memory);
+
+        vkCmdPushConstants(cmd, chunkLayout_, VK_SHADER_STAGE_VERTEX_BIT, 0,
+                           sizeof(Mat4) + sizeof(float) * 8, &push);
+        vkCmdPushConstants(cmd, chunkLayout_, VK_SHADER_STAGE_FRAGMENT_BIT,
+                           sizeof(Mat4) + sizeof(float) * 8, sizeof(float) * 8,
+                           reinterpret_cast<const uint8_t*>(&push) + sizeof(Mat4) +
+                               sizeof(float) * 8);
+        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, chunkLayout_, 0, 1,
+                                &atlasSet_, 0, nullptr);
+        VkDeviceSize offset = 0;
+        vkCmdBindVertexBuffers(cmd, 0, 1, &entityScratch_.buffer, &offset);
+        vkCmdDraw(cmd, uint32_t(n), 1, 0, 0);
+        entitiesDrawn++;
+    }
+}
+
 void Renderer::recordUI(UiDrawList& list, int fbW, int fbH) {
     if (list.vertexCount() == 0) return;
     VkCommandBuffer cmd = ctx_->cmd();

@@ -208,7 +208,7 @@ int runGame(const GameOptions& opts) {
     int32_t digTarget[3] = {0, 0, 0};
     int digFace = 1;
     float guiScale = 2.0f;
-    const float skyColor[3] = {0.62f, 0.80f, 0.98f};
+    float skyColor[3] = {0.62f, 0.80f, 0.98f}; // day sky; darkened at night
 
     UiDrawList uiList;
     int fbW = opts.width, fbH = opts.height;
@@ -226,6 +226,27 @@ int runGame(const GameOptions& opts) {
         double now = nowSeconds();
         double dt = now - lastTime;
         lastTime = now;
+        client.entityManager().tick(dt);
+
+        // ---- day/night sky tint (vanilla: 24000 ticks per cycle, 0 = dawn) ----
+        {
+            // timeOfDay counts up during the day, may be negative for night
+            double ticks = double(f3.timeOfDay);
+            ticks = std::fmod(std::fmod(ticks, 24000.0) + 24000.0, 24000.0);
+            // 0..12000 day, 12000..13800 dusk, 13800..22200 night, 22200..24000 dawn
+            double dayness = 1.0;
+            if (ticks >= 12000 && ticks < 13800) dayness = 1.0 - (ticks - 12000) / 1800.0;
+            else if (ticks >= 13800 && ticks < 22200) dayness = 0.0;
+            else if (ticks >= 22200) dayness = (ticks - 22200) / 1800.0;
+            float minB = 0.08f; // night sky brightness floor
+            // day reference sky and night reference sky
+            const float daySky[3] = {0.62f, 0.80f, 0.98f};
+            const float nightSky[3] = {0.02f, 0.03f, 0.07f};
+            for (int i = 0; i < 3; i++) {
+                float c = daySky[i] * float(dayness) + nightSky[i] * float(1.0 - dayness);
+                skyColor[i] = std::max(c, minB * c * 10.0f);
+            }
+        }
 
         window->getFramebufferSize(&fbW, &fbH);
         guiScale = fbH >= 1600 ? 3.0f : fbH >= 900 ? 2.0f : 1.5f;
@@ -275,7 +296,10 @@ int runGame(const GameOptions& opts) {
             } else if (auto* e = std::get_if<EvRespawn>(&ev)) {
                 f3.gameMode = e->gameMode;
             } else if (auto* e = std::get_if<EvPlayerList>(&ev)) {
-                (void)e;
+                if (e->joined) hud.playerJoined(e->name, e->uuid);
+                else hud.playerLeft(e->uuid);
+            } else if (auto* e = std::get_if<EvExperience>(&ev)) {
+                hud.setExperience(e->bar, e->level);
             } else if (auto* e = std::get_if<EvBrand>(&ev)) {
                 f3.serverBrand = e->brand;
             } else if (auto* e = std::get_if<EvDisconnected>(&ev)) {
@@ -315,6 +339,7 @@ int runGame(const GameOptions& opts) {
             hud.f3 = !hud.f3;
             input.release(Key::F3);
         }
+        hud.tabOpen = input.down(Key::Tab);
         if (input.down(Key::BracketL)) {
             f3.viewDistance = std::max(2, f3.viewDistance - 1);
             input.release(Key::BracketL);
@@ -450,6 +475,12 @@ int runGame(const GameOptions& opts) {
         if (ctx.beginFrame(clearColor)) {
             renderer.recordWorld(vp, Vec3f(float(eye.x), float(eye.y), float(eye.z)), fogNear,
                                  fogFar, skyColor);
+            {
+                std::vector<Entity> ents = client.entityManager().snapshot();
+                renderer.recordEntities(vp, Vec3f(float(eye.x), float(eye.y), float(eye.z)),
+                                         ents, float(now));
+                f3.entitiesTracked = int(ents.size());
+            }
 
             uiList.clear();
             f3.x = player.state.pos.x;
@@ -546,16 +577,46 @@ int runSelftest() {
 
     // 5) UI draw list + text renderer with formatting codes
     UiDrawList list;
+    bool uiOk = false;
     {
         TextRenderer text(atlas, list, 2.0f);
         float w = text.drawText(4, 4, "§aGreen §lBold §rWhite _OK_", 0xFFFFFF, true);
         list.rect(0, 0, 100, 100, 1, 1, 1, 0.5f, atlas);
-        bool uiOk = list.vertexCount() > 100 && w > 40;
+        uiOk = list.vertexCount() > 100 && w > 40;
         LOG_INFO("[selftest] ui: verts=%zu textWidth=%.1f -> %s", list.vertexCount(), w,
                  uiOk ? "ok" : "FAIL");
     }
 
-    bool ok = atlasOk && meshOk && physOk && list.vertexCount() > 100;
+    // 6) entity system: spawn/move/destroy + HUD player list + vitals/xp
+    EntityManager ents;
+    // spawn coordinates are 1/32 fixed-point (vanilla), so 8.0 blocks = 256
+    ents.spawnPlayer(100, "abcdefab-1234-5678-90ab-cdefabcdefab", 256, 128, 256, 0, 0, -1);
+    ents.spawnLiving(101, 54, 320, 128, 320, 0, 0, 0);
+    ents.spawnObject(102, 1, 384, 160, 384);
+    ents.spawnOrb(103, 288, 160, 288, 5);
+    ents.moveRel(100, 16, 0, 0); // +0.5 x
+    ents.tick(0.2);
+    ents.destroy({101, 103});
+    Hud hudT;
+    hudT.playerJoined("Alex", "abcdefab-1234-5678-90ab-cdefabcdefab");
+    hudT.playerJoined("Steve", "11111111-2222-3333-4444-555555555555");
+    hudT.playerLeft("11111111-2222-3333-4444-555555555555");
+    hudT.setVitals(17.5f, 18);
+    hudT.setExperience(0.5f, 7);
+    auto snap = ents.snapshot();
+    const Entity* playerEnt = nullptr;
+    for (const Entity& e : snap)
+        if (e.id == 100) playerEnt = &e;
+    bool entOk = snap.size() == 2 && playerEnt != nullptr &&
+                 playerEnt->type == EntityType::Player &&
+                 std::abs(playerEnt->x - 8.5) < 1e-6 &&
+                 hudT.playerList().size() == 1 && hudT.playerList()[0].name == "Alex";
+    LOG_INFO("[selftest] entities: tracked=%zu playerX=%.2f tab=%zu name=%s -> %s", snap.size(),
+             playerEnt ? playerEnt->x : -1.0, hudT.playerList().size(),
+             hudT.playerList().empty() ? "?" : hudT.playerList()[0].name.c_str(),
+             entOk ? "ok" : "FAIL");
+
+    bool ok = atlasOk && meshOk && physOk && uiOk && entOk;
     LOG_INFO("[selftest] %s", ok ? "SELFTEST-OK" : "SELFTEST-FAIL");
     return ok ? 0 : 1;
 }
