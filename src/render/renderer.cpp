@@ -99,8 +99,11 @@ Renderer::~Renderer() { cleanup(); }
 bool Renderer::init(VkContext* ctx, const std::string& packPath) {
     ctx_ = ctx;
     atlas_.load(packPath);
+    LOG_INFO("renderer: atlas ready, uploading to GPU");
     if (!createAtlasImage()) return false;
+    LOG_INFO("renderer: atlas image + descriptor set ready");
     if (!createPipelines()) return false;
+    LOG_INFO("renderer: pipelines ready");
     return true;
 }
 
@@ -109,6 +112,12 @@ void Renderer::cleanup() {
     VkDevice dev = ctx_->device();
     for (auto& kv : meshes_) destroySectionGpu(kv.second);
     meshes_.clear();
+    ctx_->destroyBuffer(entityScratch_);
+    entityScratch_ = {};
+    entityScratchCap_ = 0;
+    ctx_->destroyBuffer(uiScratch_);
+    uiScratch_ = {};
+    uiScratchCap_ = 0;
     if (atlasSampler_) vkDestroySampler(dev, atlasSampler_, nullptr);
     if (atlasView_) vkDestroyImageView(dev, atlasView_, nullptr);
     if (atlasImage_) vkDestroyImage(dev, atlasImage_, nullptr);
@@ -369,7 +378,8 @@ void Renderer::uploadAtlasIfDirty() {
                     &mapped) == VK_SUCCESS) {
         std::memcpy(mapped, atlas_.pixels(), atlas_.pixelsBytes());
         vkUnmapMemory(ctx_->device(), staging.memory);
-        ctx_->copyBufferToImage(staging, atlasImage_, Atlas::SIZE_PX, Atlas::SIZE_PX);
+        ctx_->oneShotCopyBufferToImage(staging, atlasImage_, uint32_t(Atlas::SIZE_PX),
+                                       uint32_t(Atlas::SIZE_PX));
     }
     atlas_.clearUploadFlag();
 }
@@ -693,25 +703,23 @@ void Renderer::recordUI(UiDrawList& list, int fbW, int fbH) {
 
     // upload quad list through a host-visible scratch buffer each frame
     size_t bytes = list.verts.size() * sizeof(UiVertex);
-    static GpuBuffer scratch;
-    static size_t scratchCap = 0;
-    if (scratchCap < bytes) {
-        ctx_->destroyBuffer(scratch);
-        scratch = ctx_->createBuffer(VkDeviceSize(bytes),
-                                     VK_BUFFER_USAGE_VERTEX_BUFFER_BIT,
-                                     VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
-                                         VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
-        scratchCap = scratch.buffer ? bytes : 0;
-        if (!scratch.buffer) return;
+    if (uiScratchCap_ < bytes) {
+        ctx_->destroyBuffer(uiScratch_);
+        uiScratch_ = ctx_->createBuffer(VkDeviceSize(bytes),
+                                        VK_BUFFER_USAGE_VERTEX_BUFFER_BIT,
+                                        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+                                            VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+        uiScratchCap_ = uiScratch_.buffer ? bytes : 0;
+        if (!uiScratch_.buffer) return;
     }
     void* mapped = nullptr;
-    if (vkMapMemory(ctx_->device(), scratch.memory, 0, VkDeviceSize(bytes), 0, &mapped) !=
+    if (vkMapMemory(ctx_->device(), uiScratch_.memory, 0, VkDeviceSize(bytes), 0, &mapped) !=
         VK_SUCCESS)
         return;
     std::memcpy(mapped, list.verts.data(), bytes);
-    vkUnmapMemory(ctx_->device(), scratch.memory);
+    vkUnmapMemory(ctx_->device(), uiScratch_.memory);
     VkDeviceSize offset = 0;
-    vkCmdBindVertexBuffers(cmd, 0, 1, &scratch.buffer, &offset);
+    vkCmdBindVertexBuffers(cmd, 0, 1, &uiScratch_.buffer, &offset);
     vkCmdDraw(cmd, uint32_t(list.verts.size()), 1, 0, 0);
 }
 

@@ -33,11 +33,20 @@ endif()
 if(MCPP_STUB_VULKAN AND NOT WIN32 AND NOT Vulkan_FOUND AND NOT VULKAN_LIBRARY)
     # Minimal loader stub so the project links on machines without the loader
     # (compile/runtime testing of headless mode only). The client bootstraps
-    # everything through vkGetInstanceProcAddr.
+    # everything through vkGetInstanceProcAddr; the extra link-only stubs cover
+    # every entry point the one-shot upload path calls directly.
     file(WRITE ${CMAKE_BINARY_DIR}/stub_vulkan.c "
 #include <stdint.h>
 void* vkGetInstanceProcAddr(void* a, const char* b) { (void)a; (void)b; return 0; }
 void* vkGetDeviceProcAddr(void* a, const char* b) { (void)a; (void)b; return 0; }
+void* vkAllocateCommandBuffers(void* a, const void* b, void* c) { (void)a;(void)b;(void)c; return 0; }
+void* vkFreeCommandBuffers(void* a, void* b, unsigned c, void* d) { (void)a;(void)b;(void)c;(void)d; return 0; }
+void* vkQueueSubmit(void* a, unsigned b, const void* c, void* d) { (void)a;(void)b;(void)c;(void)d; return 0; }
+void* vkCreateFence(void* a, const void* b, const void* c, void** d) { (void)a;(void)b;(void)c;(void)d; return 0; }
+void* vkDestroyFence(void* a, void* b, const void* c) { (void)a;(void)b;(void)c; return 0; }
+void* vkWaitForFences(void* a, unsigned b, void* c, unsigned d, unsigned long long e) { (void)a;(void)b;(void)c;(void)d;(void)e; return 0; }
+void* vkDestroyBuffer(void* a, void* b, const void* c) { (void)a;(void)b;(void)c; return 0; }
+void* vkFreeMemory(void* a, void* b, const void* c) { (void)a;(void)b;(void)c; return 0; }
 ")
     add_library(vulkan_stub SHARED ${CMAKE_BINARY_DIR}/stub_vulkan.c)
     set(MCPP_VK_LIBS vulkan_stub)

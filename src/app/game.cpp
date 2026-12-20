@@ -180,6 +180,7 @@ int runGame(const GameOptions& opts) {
         LOG_ERROR("renderer init failed");
         return 1;
     }
+    LOG_INFO("renderer initialized; entering main loop");
 
     World world;
     PlayerController player;

@@ -41,7 +41,9 @@ public:
     void destroyBuffer(GpuBuffer& b) const;
     VkImage createImage2D(uint32_t w, uint32_t h, VkFormat format,
                           VkImageUsageFlags usage, VkDeviceMemory* outMemory) const;
-    void copyBufferToImage(GpuBuffer& staging, VkImage image, uint32_t w, uint32_t h);
+    // Immediate one-shot upload (own cmd buffer + submit + wait). Safe to call
+    // outside the frame loop (e.g. before the first beginFrame).
+    void oneShotCopyBufferToImage(GpuBuffer& staging, VkImage image, uint32_t w, uint32_t h);
     void destroyImage(VkImage image, VkDeviceMemory memory) const;
     VkImageView createImageView(VkImage image, VkFormat format) const;
     void destroyImageView(VkImageView view) const;
@@ -103,7 +105,6 @@ private:
     uint32_t frameIndex_ = 0;
     uint32_t imageIndex_ = 0;
     bool framebufferResized_ = false;
-    std::vector<GpuBuffer> stagingBuffers_; // freed one frame later (after fence wait)
 };
 
 } // namespace mcpp

@@ -424,9 +424,6 @@ void VkContext::cleanup() {
 
 bool VkContext::beginFrame(const float clearColor[4]) {
     vkWaitForFences(device_, 1, &inFlight_[frameIndex_], VK_TRUE, UINT64_MAX);
-    // staging buffers from the previous frame are no longer referenced
-    for (GpuBuffer& b : stagingBuffers_) destroyBuffer(b);
-    stagingBuffers_.clear();
 
     uint32_t image = 0;
     VkResult r = vkAcquireNextImageKHR(device_, swapchain_, UINT64_MAX,
@@ -550,7 +547,9 @@ GpuBuffer VkContext::createBuffer(VkDeviceSize bytes, VkBufferUsageFlags usage,
 }
 
 void VkContext::uploadBuffer(GpuBuffer& dst, const void* data, VkDeviceSize bytes) {
-    // staging copy to DEVICE_LOCAL
+    // staging copy to DEVICE_LOCAL — recorded into the current frame's command
+    // buffer (caller runs this inside updateMeshes before beginFrame records
+    // fresh commands; the copy must therefore be submitted immediately).
     GpuBuffer staging = createBuffer(bytes, VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
                                      VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
                                          VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
@@ -560,13 +559,42 @@ void VkContext::uploadBuffer(GpuBuffer& dst, const void* data, VkDeviceSize byte
         std::memcpy(mapped, data, size_t(bytes));
         vkUnmapMemory(device_, staging.memory);
     }
-    VkCommandBuffer tmp = cmdBuffers_[frameIndex_]; // record inside current frame
+
+    // one-shot submit outside the frame loop
+    VkCommandBufferAllocateInfo ai{};
+    ai.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
+    ai.commandPool = commandPool_;
+    ai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+    ai.commandBufferCount = 1;
+    VkCommandBuffer cmd = VK_NULL_HANDLE;
+    if (vkAllocateCommandBuffers(device_, &ai, &cmd) != VK_SUCCESS || !cmd) {
+        destroyBuffer(staging);
+        return;
+    }
+    VkCommandBufferBeginInfo bi{};
+    bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+    bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+    if (vkBeginCommandBuffer(cmd, &bi) != VK_SUCCESS) {
+        vkFreeCommandBuffers(device_, commandPool_, 1, &cmd);
+        destroyBuffer(staging);
+        return;
+    }
     VkBufferCopy region{0, 0, bytes};
-    vkCmdCopyBuffer(tmp, staging.buffer, dst.buffer, 1, &region);
-    // destroy staging after submit — queue a one-shot deletion by leaking-safe pattern:
-    // wait-free approach for MVP: keep small staging alive until endFrame device idle on
-    // buffer destruction is done via destroyBuffer() by the caller after frame end.
-    stagingBuffers_.push_back(staging);
+    vkCmdCopyBuffer(cmd, staging.buffer, dst.buffer, 1, &region);
+    vkEndCommandBuffer(cmd);
+    VkSubmitInfo si{};
+    si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+    si.commandBufferCount = 1;
+    si.pCommandBuffers = &cmd;
+    VkFence fence = VK_NULL_HANDLE;
+    VkFenceCreateInfo fi{};
+    fi.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
+    vkCreateFence(device_, &fi, nullptr, &fence);
+    vkQueueSubmit(graphicsQueue_, 1, &si, fence);
+    vkWaitForFences(device_, 1, &fence, VK_TRUE, UINT64_MAX);
+    vkDestroyFence(device_, fence, nullptr);
+    vkFreeCommandBuffers(device_, commandPool_, 1, &cmd);
+    destroyBuffer(staging);
 }
 
 void VkContext::destroyBuffer(GpuBuffer& b) const {
@@ -607,9 +635,30 @@ VkImage VkContext::createImage2D(uint32_t w, uint32_t h, VkFormat format,
     return image;
 }
 
-void VkContext::copyBufferToImage(GpuBuffer& staging, VkImage image, uint32_t w, uint32_t h) {
-    // transition UNDEFINED -> TRANSFER_DST
-    VkCommandBuffer tmp = cmdBuffers_[frameIndex_];
+// (copyBufferToImage was superseded by oneShotCopyBufferToImage: uploads now
+//  happen outside the frame loop, so recording into cmdBuffers_[frameIndex_]
+//  before vkBeginCommandBuffer would be lost — and undefined on some drivers.)
+
+void VkContext::oneShotCopyBufferToImage(GpuBuffer& staging, VkImage image, uint32_t w, uint32_t h) {
+    // allocate a short-lived command buffer from the (resettable) pool
+    VkCommandBufferAllocateInfo ai{};
+    ai.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
+    ai.commandPool = commandPool_;
+    ai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+    ai.commandBufferCount = 1;
+    VkCommandBuffer cmd = VK_NULL_HANDLE;
+    if (vkAllocateCommandBuffers(device_, &ai, &cmd) != VK_SUCCESS || !cmd) {
+        destroyBuffer(staging);
+        return;
+    }
+    VkCommandBufferBeginInfo bi{};
+    bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+    bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+    if (vkBeginCommandBuffer(cmd, &bi) != VK_SUCCESS) {
+        vkFreeCommandBuffers(device_, commandPool_, 1, &cmd);
+        destroyBuffer(staging);
+        return;
+    }
     VkImageMemoryBarrier bar{};
     bar.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
     bar.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
@@ -620,21 +669,34 @@ void VkContext::copyBufferToImage(GpuBuffer& staging, VkImage image, uint32_t w,
     bar.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
     bar.srcAccessMask = 0;
     bar.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
-    vkCmdPipelineBarrier(tmp, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
-                         VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1, &bar);
+    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+                          VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1, &bar);
     VkBufferImageCopy region{};
     region.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
     region.imageExtent = {w, h, 1};
-    vkCmdCopyBufferToImage(tmp, staging.buffer, image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1,
+    vkCmdCopyBufferToImage(cmd, staging.buffer, image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1,
                            &region);
-    // TRANSFER_DST -> SHADER_READ
     bar.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
     bar.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
     bar.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
     bar.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
-    vkCmdPipelineBarrier(tmp, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
-                         0, 0, nullptr, 0, nullptr, 1, &bar);
-    stagingBuffers_.push_back(staging);
+    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                         VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, 0, nullptr, 0, nullptr, 1,
+                         &bar);
+    vkEndCommandBuffer(cmd);
+    VkSubmitInfo si{};
+    si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+    si.commandBufferCount = 1;
+    si.pCommandBuffers = &cmd;
+    VkFence fence = VK_NULL_HANDLE;
+    VkFenceCreateInfo fi{};
+    fi.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
+    vkCreateFence(device_, &fi, nullptr, &fence);
+    vkQueueSubmit(graphicsQueue_, 1, &si, fence);
+    vkWaitForFences(device_, 1, &fence, VK_TRUE, UINT64_MAX);
+    vkDestroyFence(device_, fence, nullptr);
+    vkFreeCommandBuffers(device_, commandPool_, 1, &cmd);
+    destroyBuffer(staging);
 }
 
 void VkContext::destroyImage(VkImage image, VkDeviceMemory memory) const {

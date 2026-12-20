@@ -75,6 +75,8 @@ private:
     bool vpValid_ = false;
     GpuBuffer entityScratch_;   // per-frame vertex upload for entity boxes
     size_t entityScratchCap_ = 0;
+    GpuBuffer uiScratch_;       // per-frame UI quad upload
+    size_t uiScratchCap_ = 0;
 };
 
 } // namespace mcpp
