@@ -16,10 +16,33 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
+      - name: Fetch Vulkan headers + import library
+        shell: pwsh
+        run: |
+          # Vulkan headers (no SDK install needed on the runner)
+          git clone --depth 1 https://github.com/KhronosGroup/Vulkan-Headers.git vkheaders
+          # Build the vulkan-1 import library from a .def generated from the
+          # project's own vkXXX symbol usage (81 entry points linked directly).
+          New-Item -ItemType Directory -Force -Path vkimport | Out-Null
+          $symbols = Get-ChildItem -Recurse -Path src -Include *.cpp,*.h -File |
+            ForEach-Object { Select-String -Path $_.FullName -Pattern '\b(vk[A-Z][A-Za-z0-9]+)\b' -AllMatches } |
+            ForEach-Object { $_.Matches } | ForEach-Object { $_.Groups[1].Value } |
+            Sort-Object -Unique
+          Write-Host "Vulkan symbols to import: $($symbols.Count)"
+          $def = "LIBRARY vulkan-1`nEXPORTS`n"
+          foreach ($n in $symbols) { $def += "  $n`n" }
+          Set-Content vkimport\vulkan-1.def $def
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vcdir = & $vswhere -latest -property installationPath
+          $libexe = Get-ChildItem "$vcdir\VC\Tools\MSVC\*\bin\Hostx64\x64\lib.exe" |
+                    Select-Object -First 1 -ExpandProperty FullName
+          & $libexe /NOLOGO /MACHINE:X64 /DEF:vkimport\vulkan-1.def /OUT:vkimport\vulkan-1.lib
+          if (-not (Test-Path vkimport\vulkan-1.lib)) { throw "lib.exe failed" }
+
       - name: Configure & Build (Release, MSVC x64)
         shell: cmd
         run: |
-          cmake -S . -B build -A x64
+          cmake -S . -B build -A x64 -DVULKAN_HEADERS_DIR=%GITHUB_WORKSPACE%\vkheaders\include -DVULKAN_LIBRARY=%GITHUB_WORKSPACE%\vkimport\vulkan-1.lib
           cmake --build build --config Release --parallel
           if %errorlevel% neq 0 exit /b %errorlevel%
           if not exist build\Release\minecraft-cpp.exe exit /b 1

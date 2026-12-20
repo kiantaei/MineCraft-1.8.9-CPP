@@ -19,7 +19,7 @@ if(Vulkan_FOUND)
 else()
     set(VULKAN_HEADERS_DIR "" CACHE PATH "Path to Vulkan-Headers 'include' directory")
     find_library(VULKAN_LIBRARY NAMES vulkan-1 vulkan libvulkan.so.1)
-    if(NOT VULKAN_HEADERS_DIR)
+    if(NOT VULKAN_HEADERS_DIR AND NOT VULKAN_LIBRARY)
         message(FATAL_ERROR
             "Vulkan SDK not found. Install the LunarG Vulkan SDK (Windows) or libvulkan-dev (Linux), "
             "or pass -DVULKAN_HEADERS_DIR=<path to Vulkan-Headers>/include")
@@ -72,19 +72,15 @@ if(MCPP_GLSLANG)
     endforeach()
     add_custom_target(shaders ALL DEPENDS ${MCPP_SHADER_SPIRV})
 else()
-    if(WIN32)
-        message(FATAL_ERROR "glslangValidator not found. Install the Vulkan SDK "
-            "(https://vulkan.lunarg.com) so shaders can be compiled, or set VULKAN_SDK.")
-    else()
-        # On Linux allow building with the committed .spv binaries
-        foreach(out ${MCPP_SHADER_SPIRV})
-            if(NOT EXISTS ${out})
-                message(FATAL_ERROR "Missing precompiled shader ${out} and no glslangValidator found. "
-                    "Install glslang-tools or the Vulkan SDK.")
-            endif()
-        endforeach()
-        message(STATUS "Using committed precompiled shaders")
-    endif()
+    # No glslang available: fall back to the committed .spv binaries
+    # (works on any OS; Windows users installing the full SDK get a recompile)
+    foreach(out ${MCPP_SHADER_SPIRV})
+        if(NOT EXISTS ${out})
+            message(FATAL_ERROR "Missing precompiled shader ${out} and no glslangValidator found. "
+                "Install glslang-tools or the Vulkan SDK.")
+        endif()
+    endforeach()
+    message(STATUS "Using committed precompiled shaders")
 endif()
 
 # ---------------- Sources ----------------
