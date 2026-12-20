@@ -247,6 +247,16 @@ bool Renderer::createPipelines() {
     vp.viewportCount = 1;
     vp.scissorCount = 1;
 
+    // Viewport/scissor are set per frame via vkCmdSetViewport/Scissor in
+    // beginFrame. Declaring them dynamic is what makes pViewports/pScissors =
+    // NULL legal here — without this declaration some drivers (AMD) dereference
+    // the NULL pointer inside vkCreateGraphicsPipelines and crash the process.
+    VkDynamicState dynStates[] = {VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR};
+    VkPipelineDynamicStateCreateInfo dyn{};
+    dyn.sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO;
+    dyn.dynamicStateCount = 2;
+    dyn.pDynamicStates = dynStates;
+
     VkPipelineRasterizationStateCreateInfo rs{};
     rs.sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO;
     rs.polygonMode = VK_POLYGON_MODE_FILL;
@@ -298,6 +308,7 @@ bool Renderer::createPipelines() {
         gi.pMultisampleState = &ms;
         gi.pDepthStencilState = &ds;
         gi.pColorBlendState = &cb;
+        gi.pDynamicState = &dyn;
         gi.layout = chunkLayout_;
         gi.renderPass = ctx_->renderPass();
         gi.subpass = 0;
@@ -357,6 +368,7 @@ bool Renderer::createPipelines() {
     ugi.pMultisampleState = &ms;
     ugi.pDepthStencilState = &uds;
     ugi.pColorBlendState = &cb;
+    ugi.pDynamicState = &dyn;
     ugi.layout = uiLayout_;
     ugi.renderPass = ctx_->renderPass();
     ugi.subpass = 1;
