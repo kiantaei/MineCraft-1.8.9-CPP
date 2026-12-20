@@ -45,6 +45,17 @@ public:
     void selectSlot(int slot) { selected_ = slot; }
     int selectedSlot() const { return selected_; }
 
+    // real hotbar contents from window_items / set_slot (-1 = empty)
+    void setHotbarItems(const std::vector<int16_t>& items);
+    void setHotbarSlot(int slot, int16_t itemId, int8_t count);
+    const std::vector<int16_t>& hotbarItems() const { return hotbar_; }
+
+    // server title overlay (title packet)
+    void setTitle(const std::string& text, double now, bool subtitle);
+    void clearTitle();
+    void setTitleTimes(int fadeIn, int stay, int fadeOut);
+    bool hasServerTitle() const { return titleUntil_ > 0; }
+
     // TAB player list (server-driven)
     void playerJoined(const std::string& name, const std::string& uuid);
     void playerLeft(const std::string& uuid);
@@ -70,8 +81,15 @@ private:
     double blink_ = 0;
     std::vector<PlayerListEntry> tabList_;
     std::map<std::string, size_t> tabIndex_; // uuid -> index in tabList_
+    std::vector<int16_t> hotbar_;   // 9 item ids (server truth)
+    std::vector<int8_t> hotbarCount_; // stack sizes
+    std::string title_, subtitle_;
+    double titleStart_ = 0, titleUntil_ = 0;
+    int titleFade_ = 10, titleStay_ = 70, titleFadeOut_ = 20;
     void drawPlayerList(UiDrawList& list, TextRenderer& text, Atlas& atlas, int fbW, int fbH,
                         float guiScale);
+    void drawTitle(UiDrawList& list, TextRenderer& text, int fbW, int fbH, float guiScale,
+                   double now);
 };
 
 } // namespace mcpp

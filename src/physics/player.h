@@ -19,6 +19,9 @@ struct PlayerState {
     float yaw = 0, pitch = 0;
     bool onGround = true;
     bool inWater = false;
+    bool flying = false;  // creative flight (double-space toggle)
+    bool sprinting = false;
+    bool mayFly = false;  // from server abilities (creative)
 };
 
 class PlayerController {
@@ -38,6 +41,8 @@ public:
 
     // One physics tick (1/20 s) against the world.
     void tick(const PlayerInput& in, const World& world);
+    // double-space toggle like vanilla creative
+    void toggleFlight();
 
     // Voxel DDA raycast from the eye along look direction.
     // Returns hit block coords + face normal (of the block face being looked at).

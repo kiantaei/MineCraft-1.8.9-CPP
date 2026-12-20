@@ -209,6 +209,9 @@ int runGame(const GameOptions& opts) {
     int digFace = 1;
     float guiScale = 2.0f;
     float skyColor[3] = {0.62f, 0.80f, 0.98f}; // day sky; darkened at night
+    bool jumpKeyDown = false;          // double-space flight toggle tracking
+    double lastSpacePress = -1;
+    bool serverSprint = false, serverSneak = false; // last state sent to server
 
     UiDrawList uiList;
     int fbW = opts.width, fbH = opts.height;
@@ -300,6 +303,30 @@ int runGame(const GameOptions& opts) {
                 else hud.playerLeft(e->uuid);
             } else if (auto* e = std::get_if<EvExperience>(&ev)) {
                 hud.setExperience(e->bar, e->level);
+            } else if (auto* e = std::get_if<EvAbilities>(&ev)) {
+                player.state.mayFly = (e->flags & 0x04) != 0; // server allows flight
+                if (!(e->flags & 0x04)) player.state.flying = false;
+            } else if (auto* e = std::get_if<EvWindowItems>(&ev)) {
+                if (e->windowId == 0 && e->itemIds.size() >= 9) {
+                    // slots 0..8 of the player window are the hotbar
+                    hud.setHotbarItems(std::vector<int16_t>(e->itemIds.begin(),
+                                                            e->itemIds.begin() + 9));
+                }
+            } else if (auto* e = std::get_if<EvSetSlot>(&ev)) {
+                if (e->windowId == 0 && e->slot >= 0 && e->slot < 9)
+                    hud.setHotbarSlot(e->slot, e->itemId, e->count);
+            } else if (auto* e = std::get_if<EvTitle>(&ev)) {
+                switch (e->action) {
+                    case 0: hud.setTitle(e->text, now, false); break;
+                    case 1: hud.setTitle(e->text, now, true); break;
+                    case 2: hud.setTitleTimes(e->fadeIn, e->stay, e->fadeOut); break;
+                    case 3: hud.clearTitle(); break;
+                    default: hud.clearTitle(); break; // reset
+                }
+            } else if (auto* e = std::get_if<EvDifficulty>(&ev)) {
+                (void)e;
+            } else if (auto* e = std::get_if<EvSound>(&ev)) {
+                (void)e; // audio not wired yet
             } else if (auto* e = std::get_if<EvBrand>(&ev)) {
                 f3.serverBrand = e->brand;
             } else if (auto* e = std::get_if<EvDisconnected>(&ev)) {
@@ -447,6 +474,36 @@ int runGame(const GameOptions& opts) {
             in.sprint = !hud.chatOpen && input.down(Key::Ctrl);
             in.yaw = player.state.yaw;
             in.pitch = player.state.pitch;
+
+            // double-space toggles creative flight (vanilla behaviour)
+            if (in.jump && !hud.chatOpen) {
+                if (!jumpKeyDown) {
+                    double nowS = nowSeconds();
+                    if (lastSpacePress > 0 && nowS - lastSpacePress < 0.35) {
+                        player.toggleFlight();
+                        lastSpacePress = -1;
+                    } else {
+                        lastSpacePress = nowS;
+                    }
+                }
+                jumpKeyDown = true;
+            } else {
+                jumpKeyDown = false;
+            }
+
+            // tell the server about sprint / sneak changes (entity action 0x0B)
+            bool wantSprint = in.sprint && in.forward;
+            bool wantSneak = in.sneak;
+            if (wantSprint != serverSprint && client.isConnected()) {
+                client.sendEntityAction(0 /* our entity id is 0 in 1.8 join */,
+                                        wantSprint ? 3 : 4);
+                serverSprint = wantSprint;
+            }
+            if (wantSneak != serverSneak && client.isConnected()) {
+                client.sendEntityAction(0, wantSneak ? 0 : 1);
+                serverSneak = wantSneak;
+            }
+
             player.tick(in, world);
             if (client.isConnected()) {
                 client.sendPositionLook(player.state.pos.x, player.state.pos.y,

@@ -86,6 +86,34 @@ struct EvExperience {
     int32_t level = 0;
     int32_t total = 0;
 };
+struct EvAbilities {
+    uint8_t flags = 0; // bit0 damage,1 build,2 fly,3 instabuild,4 invuln
+    float flySpeed = 0.05f, walkSpeed = 0.1f;
+};
+struct EvWindowItems {
+    uint8_t windowId = 0;
+    std::vector<int16_t> itemIds; // -1 empty; window 0 = hotbar+inventory
+};
+struct EvSetSlot {
+    uint8_t windowId = 0;
+    int16_t slot = 0;
+    int16_t itemId = -1;
+    int8_t count = 0;
+    int16_t damage = 0;
+};
+struct EvTitle {
+    uint8_t action = 0; // 0 title, 1 subtitle, 2 times, 3 clear, 4 reset
+    std::string text;
+    int32_t fadeIn = 0, stay = 0, fadeOut = 0;
+};
+struct EvDifficulty {
+    uint8_t difficulty = 0;
+};
+struct EvSound {
+    std::string name;
+    double x = 0, y = 0, z = 0;
+    float volume = 1, pitch = 1;
+};
 struct EvBrand {
     std::string brand;
 };
@@ -96,7 +124,9 @@ struct EvDisconnected {
 using McEvent = std::variant<EvConnected, EvJoin, EvChat, EvChunkData, EvChunkUnload,
                              EvBlockChange, EvMultiBlockChange, EvTeleport, EvHealth,
                              EvSpawnPos, EvTimeUpdate, EvHeldSlot, EvRespawn,
-                             EvPlayerList, EvExperience, EvBrand, EvDisconnected>;
+                             EvPlayerList, EvExperience, EvAbilities, EvWindowItems,
+                             EvSetSlot, EvTitle, EvDifficulty, EvSound, EvBrand,
+                             EvDisconnected>;
 
 struct McClientOptions {
     std::string host;
@@ -133,6 +163,13 @@ public:
     void sendSettings(uint8_t viewDistance);
     void sendRespawn();
     void sendArmSwing();
+    // entity action (C->S 0x0B): 0 start sneak, 1 stop sneak, 2 stop sleeping,
+    // 3 start sprint, 4 stop sprint, 5 start riding jump, 6 open inventory
+    void sendEntityAction(int32_t entityId, int32_t actionId, int32_t jumpBoost = 0);
+    // player abilities (C->S 0x13): flags bit0 damage,1 build,2 fly,3 instabuild
+    void sendAbilities(uint8_t flags, float flyingSpeed, float walkingSpeed);
+    // confirm transaction (C->S 0x0F) — vanilla always accepts
+    void confirmTransaction(uint8_t windowId, int16_t action, bool accepted);
 
     // ---- status ping (blocking; separate from the client connection) ----
     static bool pingServer(const std::string& host, uint16_t port, std::string& jsonOut,
@@ -159,6 +196,8 @@ private:
     std::string readUuid(ByteBuffer& buf);
     // Consumes count+data (+optional nbt hint) after a slot's item id.
     void skipSlotRest(ByteBuffer& buf);
+    // Skips a full (named) NBT compound (tile entities, item nbt, entity nbt).
+    void skipNbt(ByteBuffer& buf);
     // Reads one (decompressed) packet frame from the socket; false on error/close.
     bool readNextFrame(ByteBuffer& frame, const char* phase);
 
@@ -186,6 +225,8 @@ private:
     bool settingsSent_ = false;
     int32_t unloadCx_ = 0, unloadCz_ = 0; // 1.8 chunk unload marker
     EntityManager entities_;
+    // block-break crack stages by breaker entity id: {x,y,z,stage}
+    std::map<int32_t, std::array<int32_t, 4>> breakStages_;
 };
 
 } // namespace mcpp

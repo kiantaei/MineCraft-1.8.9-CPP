@@ -2,32 +2,38 @@
 
 کلاینت Minecraft 1.8.9 که از صفر با **C++17 و Vulkan** نوشته شده — بدون هیچ کپی‌برداری از کد یا asset های Mojang.
 
-- **پروتکل:** Minecraft 1.8 / 1.8.8 / 1.8.9 (protocol **47**)
+- **پروتکل:** Minecraft 1.8 / 1.8.8 / 1.8.9 (protocol **47**) — **همه 74 پکت S→C و 26 پکت C→S** پیاده‌سازی/پارس می‌شوند
 - **مد اتصال:** Offline-mode (سرورهایی که احراز هویت Mojang نمی‌خواهند)
 - **رندر:** Vulkan خالص (بدون GLFW/GLM/STB-external — فقط هدرهای public-domain داخل `third_party/`)
 - **پلتفرم هدف:** Windows (روی Linux هم بیلد و تست می‌شود)
+- **CI/Release:** هر push به `main` روی GitHub Actions برای ویندوز بیلد می‌شود؛ تگ `v*` یک Release با فایل zip قابل‌دانلود می‌سازد.
 
-## وضعیت فعلی (MVP)
+## وضعیت فعلی (v0.3)
 
 | بخش | وضعیت |
 |---|---|
 | اتصال به سرور 1.8.9 (handshake → login → play) | ✅ تست‌شده end-to-end |
-| فشرده‌سازی zlib + رمزگشایی chunk های 1.8 | ✅ تست‌شده |
+| فشرده‌سازی zlib + رمزگشایی chunk های 1.8 (تکی + **Bulk**) | ✅ تست‌شده |
 | Keep-alive، چت، موقعیت 20Hz، teleport، سلامتی | ✅ تست‌شده |
+| **تمام پکت‌های Play state 1.8.9** (74 عدد S→C): entities، chunkها، پنجره‌ها، تیترها، scoreboard، particles، sound، abilities، NBT و… | ✅ |
 | رندر chunk با face-culling + Ambient Occlusion + نور | ✅ |
-| فیزیک vanilla (گرانش 0.08، پرش 0.42، شنا، auto-step) | ✅ تست‌شده |
+| فیزیک vanilla (گرانش 0.08، پرش 0.42، شنا، auto-step، **پرواز کریتیو دابل-اسپیس، sprint×1.3، sneak×0.3**) | ✅ تست‌شده |
 | چت با کدهای رنگ § و فونت یونیکد (فارسی، بدون shaping) | ✅ |
-| هات‌بار، F3، کراس‌هیر، نشانگر بلاک | ✅ |
+| هات‌بار با **آیتم‌های واقعی از Window Items/Set Slot**، F3، کراس‌هیر | ✅ |
 | موجودیت‌ها: بازیکنان/موب‌ها/آیتم افتاده/اورب XP (spawn، حرکت روان، destroy) | ✅ تست‌شده |
-| HUD کامل: سلامتی، گرسنگی، نوار تجربه + سطح | ✅ |
+| HUD کامل: سلامتی، گرسنگی، نوار تجربه + سطح + **Title/Subtitle سرور** | ✅ |
 | لیست بازیکنان با TAB (نام + ping از player_info) | ✅ |
 | شب و روز: رنگ آسمان/مه از Time Update | ✅ |
-| رندر باکس‌های رنگی برای انتیتی‌ها (placeholder تا مدل واقعی) | ✅ |
+| sprint/sneak به سرور (Entity Action) + Player Abilities (پرواز) | ✅ |
 | مدل واقعی انسان/موب (skin/mesh) | ❌ نقشه راه |
 | کاشتن/شکستن با پیشرفت واقعی mining | ❌ نقشه راه (فعلاً creative-style) |
 | آنلاین‌مود (احراز هویت Mojang + encryption) | ❌ طبق انتخاب شما، خارج از MVP |
 
-**تست‌ها:** `bash tests/run_tests.sh build/minecraft-cpp` — یک سرور ماک 1.8.9 (Python) اجرا می‌کند و کل مسیر پروتکل را با کلاینت headless راستی‌آزمایی می‌کند (`ALL-TESTS-OK`). تست CPU بدون GPU: `minecraft-cpp --selftest`.
+**تست‌ها:** `bash tests/run_tests.sh build/minecraft-cpp` — یک سرور ماک 1.8.9 (Python) اجرا می‌کند و کل مسیر پروتکل (از جمله bulk chunks، window items، title، abilities، entity actions) را با کلاینت headless راستی‌آزمایی می‌کند (`ALL-TESTS-OK`). تست CPU بدون GPU: `minecraft-cpp --selftest`.
+
+## دانلود بازی آماده (ویندوز)
+
+به صفحه **[Releases](https://github.com/kiantaei/MineCraft-1.8.9-CPP/releases)** بروید، فایل `MineCraft-1.8.9-CPP-windows-v*.zip` را دانلود و extract کنید و `minecraft-cpp.exe` را اجرا کنید. هر تگ `v*` به‌صورت خودکار توسط GitHub Actions (`.github/workflows/windows-release.yml`) بیلد و منتشر می‌شود.
 
 ## بیلد روی Windows (هدف اصلی)
 

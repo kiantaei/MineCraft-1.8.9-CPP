@@ -12,6 +12,60 @@ void Hud::addChat(const std::string& text, double now) {
     while (lines_.size() > 100) lines_.pop_front();
 }
 
+void Hud::setHotbarItems(const std::vector<int16_t>& items) {
+    hotbar_ = items;
+    hotbarCount_.assign(items.size(), 1);
+}
+
+void Hud::setHotbarSlot(int slot, int16_t itemId, int8_t count) {
+    if (slot < 0 || slot >= int(hotbar_.size())) return;
+    hotbar_[size_t(slot)] = itemId;
+    hotbarCount_[size_t(slot)] = count;
+}
+
+void Hud::setTitle(const std::string& text, double now, bool subtitle) {
+    if (subtitle) subtitle_ = text;
+    else {
+        title_ = text;
+        if (!text.empty()) {
+            titleStart_ = now;
+            titleUntil_ = now + double(titleFade_ + titleStay_ + titleFadeOut_) / 20.0;
+        } else {
+            titleUntil_ = 0;
+        }
+    }
+}
+
+void Hud::clearTitle() {
+    title_.clear();
+    subtitle_.clear();
+    titleUntil_ = 0;
+}
+
+void Hud::setTitleTimes(int fadeIn, int stay, int fadeOut) {
+    titleFade_ = fadeIn;
+    titleStay_ = stay;
+    titleFadeOut_ = fadeOut;
+}
+
+void Hud::drawTitle(UiDrawList& list, TextRenderer& text, int fbW, int fbH, float guiScale,
+                    double now) {
+    if (titleUntil_ <= 0 || now > titleUntil_) {
+        titleUntil_ = 0;
+        return;
+    }
+    (void)list;
+    float vw = fbW / guiScale, vh = fbH / guiScale;
+    if (!title_.empty()) {
+        float w = text.measureText(title_);
+        text.drawText((vw - w) / 2.0f, vh * 0.25f, title_, 0xFFFFFF, true);
+    }
+    if (!subtitle_.empty()) {
+        float w = text.measureText(subtitle_);
+        text.drawText((vw - w) / 2.0f, vh * 0.25f + 14.0f, subtitle_, 0xFFFFAA, true);
+    }
+}
+
 void Hud::playerJoined(const std::string& name, const std::string& uuid) {
     auto it = tabIndex_.find(uuid);
     if (it != tabIndex_.end()) {
@@ -99,13 +153,28 @@ void Hud::draw(UiDrawList& list, TextRenderer& text, Atlas& atlas, int fbW, int 
                           1, 1, atlas);
         }
     }
-    // item icons: fixed creative-ish palette (MVP)
+    // item icons: server-provided hotbar ids when present, else fixed palette
+    bool realItems = hotbar_.size() >= 9;
     static const uint8_t palette[9][2] = {{1, 0}, {3, 0}, {2, 0}, {4, 0}, {5, 0},
                                           {12, 0}, {20, 0}, {50, 0}, {45, 0}};
     for (int i = 0; i < 9; i++) {
         float ix = hbX + 3 + i * 20;
         float iy = hbY + 3;
-        AtlasTile t = atlas.tile(iconTextureFor(palette[i][0], palette[i][1]));
+        AtlasTile t;
+        if (realItems && hotbar_[i] > 0) {
+            // map item id -> icon (items 256+: use their item texture; blocks use block tile)
+            t = atlas.tile(iconTextureFor(hotbar_[i] < 256 ? uint8_t(hotbar_[i]) : uint8_t(1),
+                                          hotbar_[i] >> 8));
+            if (hotbar_[i] >= 256) {
+                // fallback: show the block form of the item (e.g. 278 pickaxe -> tool glyph
+                // not in procedural atlas; use stone icon as stand-in)
+                t = atlas.tile(iconTextureFor(uint8_t(1), 0));
+            }
+        } else if (realItems) {
+            continue; // empty slot: no icon
+        } else {
+            t = atlas.tile(iconTextureFor(palette[i][0], palette[i][1]));
+        }
         list.quad(ix * guiScale, iy * guiScale, 16 * guiScale, 16 * guiScale, t, 1, 1, 1, 1);
     }
     // slot number
@@ -217,6 +286,9 @@ void Hud::draw(UiDrawList& list, TextRenderer& text, Atlas& atlas, int fbW, int 
 
     // ---- TAB player list (hold Tab) ----
     if (tabOpen) drawPlayerList(list, text, atlas, fbW, fbH, guiScale);
+
+    // ---- server title / subtitle overlay ----
+    drawTitle(list, text, fbW, fbH, guiScale, now);
 }
 
 } // namespace mcpp

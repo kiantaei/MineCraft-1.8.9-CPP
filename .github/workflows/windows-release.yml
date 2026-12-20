@@ -1,0 +1,83 @@
+name: Windows Build & Release
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Configure & Build (Release, MSVC x64)
+        shell: cmd
+        run: |
+          cmake -S . -B build -A x64
+          cmake --build build --config Release --parallel
+          if %errorlevel% neq 0 exit /b %errorlevel%
+          if not exist build\Release\minecraft-cpp.exe exit /b 1
+
+      - name: Stage portable package
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path package | Out-Null
+          Copy-Item build\Release\minecraft-cpp.exe package\
+          Copy-Item -Recurse -Force assets package\assets
+          Set-Content package\README-RUN.txt @"
+          MineCraft-1.8.9-CPP (protocol 47, Vulkan renderer)
+          =================================================
+
+          REQUIREMENTS
+            Windows 10/11 x64 with a Vulkan-capable GPU + an up-to-date
+            vendor driver (NVIDIA / AMD / Intel Arc).
+
+          RUN
+            Extract anywhere, then double-click minecraft-cpp.exe
+            (run from a terminal to see the logs), or:
+              minecraft-cpp --host <server> --port 25565 --user Steve
+            Offline/LAN vanilla servers (1.8 - 1.8.9) work end-to-end.
+            Online-mode (Mojang auth) is intentionally not implemented;
+            online-mode servers will kick you with a verification error.
+
+          CONTROLS
+            WASD move | Space jump | double-Space creative flight
+            Ctrl sprint | Shift sneak | T or / chat | F3 debug
+            TAB (hold) player list | 1..9 + wheel hotbar
+            Left click break | Right click place | Esc release mouse
+          "@
+          $ver = "${{ github.ref_name }}"
+          if (-not $ver -or $ver -eq "main") { $ver = "dev" }
+          Compress-Archive -Path package\* `
+            -DestinationPath "MineCraft-1.8.9-CPP-windows-$ver.zip"
+          Get-ChildItem package
+          Write-Host "ZIP: MineCraft-1.8.9-CPP-windows-$ver.zip"
+
+      - name: Upload build artifact (every run)
+        uses: actions/upload-artifact@v4
+        with:
+          name: MineCraft-1.8.9-CPP-windows
+          path: '*.zip'
+          retention-days: 30
+
+      - name: Create GitHub Release (tag pushes only)
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: '*.zip'
+          generate_release_notes: true
+          body: |
+            MineCraft 1.8.9 client — C++17 + Vulkan renderer, protocol 47.
+
+            **Download the .zip below, extract, run `minecraft-cpp.exe`.**
+            - Windows 10/11 x64, Vulkan-capable GPU required.
+            - Offline/LAN vanilla servers (1.8–1.8.9) supported end-to-end:
+              chunks, physics, chat, entities, full HUD, TAB list, day/night,
+              titles, hotbar items, bulk chunks.
+            - Connect: `minecraft-cpp.exe --host <ip> --port 25565 --user <name>`

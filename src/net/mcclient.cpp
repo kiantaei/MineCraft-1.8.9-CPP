@@ -7,6 +7,7 @@
 
 #include <chrono>
 #include <cstring>
+#include <functional>
 #include <map>
 
 namespace mcpp {
@@ -157,6 +158,33 @@ void McClient::sendRespawn() {
 void McClient::sendArmSwing() {
     if (!connected_.load()) return;
     sendPacket(0x0A, ByteBuffer{});
+}
+
+void McClient::sendEntityAction(int32_t entityId, int32_t actionId, int32_t jumpBoost) {
+    if (!connected_.load()) return;
+    ByteBuffer p;
+    p.writeVarint(entityId);
+    p.writeVarint(actionId);
+    p.writeVarint(jumpBoost);
+    sendPacket(0x0B, p);
+}
+
+void McClient::sendAbilities(uint8_t flags, float flyingSpeed, float walkingSpeed) {
+    if (!connected_.load()) return;
+    ByteBuffer p;
+    p.data.push_back(flags);
+    p.writeF32(flyingSpeed);
+    p.writeF32(walkingSpeed);
+    sendPacket(0x13, p);
+}
+
+void McClient::confirmTransaction(uint8_t windowId, int16_t action, bool accepted) {
+    if (!connected_.load()) return;
+    ByteBuffer p;
+    p.data.push_back(uint8_t(int8_t(windowId)));
+    p.writeI16(action);
+    p.data.push_back(accepted ? 1 : 0);
+    sendPacket(0x0F, p);
 }
 
 // ---------------------------------------------------------------- flow
@@ -312,6 +340,56 @@ void McClient::skipSlotRest(ByteBuffer& buf) {
         // skip a full (non-empty) compound by scanning for a simple form:
         // count of remaining is our only safe hint — stop here and ignore rest
     }
+}
+
+void McClient::skipNbt(ByteBuffer& buf) {
+    // NBT binary format: tag type u8; TAG_End(0) terminates compounds.
+    // Types: 0 End,1 Byte,2 Short,3 Int,4 Long,5 Float,6 Double,7 ByteArray,
+    //        8 String,9 List,10 Compound,11 IntArray
+    std::function<void(bool)> readTag = [&](bool named) {
+        uint8_t type = buf.readU8();
+        if (type == 0) return;
+        if (named) buf.readString(); // tag name
+        switch (type) {
+            case 1: (void)buf.readU8(); break;
+            case 2: (void)buf.readI16(); break;
+            case 3: (void)buf.readI32(); break;
+            case 4: (void)buf.readI64(); break;
+            case 5: (void)buf.readF32(); break;
+            case 6: (void)buf.readF64(); break;
+            case 7: {
+                int32_t n = buf.readI32();
+                for (int i = 0; i < n && buf.remaining() > 0; i++) (void)buf.readU8();
+                break;
+            }
+            case 8: buf.readString(); break;
+            case 9: {
+                uint8_t elemType = buf.readU8();
+                int32_t n = buf.readI32();
+                for (int i = 0; i < n && buf.remaining() > 0; i++) readTag(false);
+                (void)elemType;
+                break;
+            }
+            case 10: {
+                while (buf.remaining() > 0) {
+                    uint8_t t = buf.peekU8();
+                    if (t == 0) {
+                        (void)buf.readU8();
+                        break;
+                    }
+                    readTag(true);
+                }
+                break;
+            }
+            case 11: {
+                int32_t n = buf.readI32();
+                for (int i = 0; i < n && buf.remaining() > 0; i++) (void)buf.readI32();
+                break;
+            }
+            default: return; // unknown: bail to stay aligned with frame end
+        }
+    };
+    readTag(true);
 }
 
 bool McClient::readNextFrame(ByteBuffer& frame, const char* phase) {
@@ -764,6 +842,347 @@ void McClient::handlePlayPacket(int32_t id, ByteBuffer& buf) {
             ev.level = buf.readVarint();
             ev.total = buf.readVarint();
             queueEvent(ev);
+            break;
+        }
+        case 0x39: { // abilities
+            EvAbilities ev;
+            ev.flags = buf.readU8();
+            ev.flySpeed = buf.readF32();
+            ev.walkSpeed = buf.readF32();
+            queueEvent(ev);
+            break;
+        }
+        case 0x30: { // window items (hotbar + inventory)
+            EvWindowItems ev;
+            ev.windowId = buf.readU8();
+            int16_t count = buf.readI16();
+            if (count < 0 || count > 200) break;
+            ev.itemIds.reserve(size_t(count));
+            for (int i = 0; i < count; i++) {
+                int16_t id = buf.readI16();
+                ev.itemIds.push_back(id);
+                if (id != -1) skipSlotRest(buf);
+            }
+            queueEvent(std::move(ev));
+            break;
+        }
+        case 0x2F: { // set slot
+            EvSetSlot ev;
+            ev.windowId = uint8_t(int8_t(buf.readI8()));
+            ev.slot = buf.readI16();
+            int16_t id = buf.readI16();
+            ev.itemId = id;
+            if (id != -1) {
+                ev.count = int8_t(buf.readU8());
+                ev.damage = buf.readI16();
+                skipNbt(buf);
+            }
+            queueEvent(ev);
+            break;
+        }
+        case 0x45: { // title
+            EvTitle ev;
+            ev.action = uint8_t(buf.readVarint());
+            if (ev.action <= 1) ev.text = buf.readString();
+            if (ev.action == 2) {
+                ev.fadeIn = buf.readI32();
+                ev.stay = buf.readI32();
+                ev.fadeOut = buf.readI32();
+            }
+            queueEvent(std::move(ev));
+            break;
+        }
+        case 0x41: { // difficulty
+            EvDifficulty ev;
+            ev.difficulty = buf.readU8();
+            queueEvent(ev);
+            break;
+        }
+        case 0x29: { // named sound effect
+            EvSound ev;
+            ev.name = buf.readString();
+            ev.x = buf.readI32() / 8.0;
+            ev.y = buf.readI32() / 8.0;
+            ev.z = buf.readI32() / 8.0;
+            ev.volume = buf.readF32();
+            ev.pitch = float(buf.readU8()) / 63.5f; // 0..255 -> 0..4
+            queueEvent(std::move(ev));
+            break;
+        }
+        case 0x2B: { // game state change (e.g. change game mode)
+            uint8_t reason = buf.readU8();
+            float value = buf.readF32();
+            if (reason == 3) { // change game mode
+                queueEvent(EvRespawn{0, uint8_t(int(value)), ""});
+            }
+            break;
+        }
+        case 0x10: { // spawn painting
+            int32_t id = buf.readVarint();
+            std::string title = buf.readString();
+            auto pos = buf.readPosition();
+            uint8_t dir = buf.readU8();
+            entities_.spawnObject(id, 9 /*painting-ish object stand-in*/, pos.x, pos.y, pos.z);
+            (void)title;
+            (void)dir;
+            break;
+        }
+        case 0x14: { // entity (keep-alive for idle entities; no payload effect)
+            (void)buf.readVarint();
+            break;
+        }
+        case 0x0A: { // bed
+            (void)buf.readVarint();
+            (void)buf.readPosition();
+            break;
+        }
+        case 0x0B: { // animation (swing etc.)
+            (void)buf.readVarint();
+            (void)buf.readU8();
+            break;
+        }
+        case 0x1B: { // attach entity (leash / riding)
+            (void)buf.readI32();
+            (void)buf.readI32();
+            (void)buf.readU8();
+            break;
+        }
+        case 0x1D: { // entity effect
+            (void)buf.readVarint();
+            (void)buf.readI8();
+            (void)buf.readI8();
+            (void)buf.readVarint();
+            (void)buf.readU8();
+            break;
+        }
+        case 0x1E: { // remove entity effect
+            (void)buf.readVarint();
+            (void)buf.readI8();
+            break;
+        }
+        case 0x20: { // update attributes
+            (void)buf.readVarint();
+            int32_t props = buf.readI32();
+            for (int i = 0; i < props && buf.remaining() > 0; i++) {
+                buf.readString();
+                (void)buf.readF64(); // value
+                int32_t mods = buf.readVarint();
+                for (int m = 0; m < mods && buf.remaining() > 0; m++) {
+                    for (int b = 0; b < 16; b++) (void)buf.readU8(); // modifier UUID
+                    (void)buf.readF64(); // amount
+                    (void)buf.readU8();  // operation
+                }
+            }
+            break;
+        }
+        case 0x24: { // block action (note blocks, pistons, chests opening)
+            (void)buf.readPosition();
+            (void)buf.readU8();
+            (void)buf.readU8();
+            (void)buf.readVarint();
+            break;
+        }
+        case 0x25: { // block break animation (crack stage 0..9, -1 clear)
+            int32_t breakerId = buf.readVarint();
+            auto pos = buf.readPosition();
+            int8_t stage = int8_t(buf.readU8());
+            // track crack stage for renderer overlay
+            if (breakerId >= 0 && stage >= 0 && stage <= 9) breakStages_[breakerId] = {pos.x, pos.y, pos.z, stage};
+            else if (breakerId >= 0) breakStages_.erase(breakerId);
+            break;
+        }
+        case 0x27: { // explosion
+            (void)buf.readF32();
+            (void)buf.readF32();
+            (void)buf.readF32();
+            (void)buf.readF32();
+            int32_t affected = buf.readI32();
+            for (int i = 0; i < affected; i++) {
+                (void)buf.readI8();
+                (void)buf.readI8();
+                (void)buf.readI8();
+            }
+            (void)buf.readF32();
+            (void)buf.readF32();
+            (void)buf.readF32();
+            break;
+        }
+        case 0x28: { // world event (sound: block break, door, portal...)
+            int32_t effectId = buf.readI32();
+            auto pos = buf.readPosition();
+            int32_t data = buf.readI32();
+            uint8_t global = buf.readU8();
+            (void)effectId;
+            (void)data;
+            (void)global;
+            break;
+        }
+        case 0x2A: { // world particles
+            int32_t particleId = buf.readI32();
+            uint8_t longDistance = buf.readU8();
+            (void)longDistance;
+            for (int i = 0; i < 10; i++) (void)buf.readF32(); // pos + offsets + data + count
+            if (particleId == 36) { // iconcrack: extra item id + damage
+                (void)buf.readVarint();
+                (void)buf.readVarint();
+            }
+            break;
+        }
+        case 0x2C: { // spawn weather entity (lightning bolt)
+            int32_t id = buf.readVarint();
+            int8_t type = int8_t(buf.readU8());
+            double x = buf.readI32(), y = buf.readI32(), z = buf.readI32();
+            entities_.spawnObject(id, type, x, y, z);
+            break;
+        }
+        case 0x2D: { // open window
+            (void)buf.readU8();
+            buf.readString(); // inventory type
+            buf.readString(); // window title (json)
+            (void)buf.readU8(); // slot count
+            break;
+        }
+        case 0x2E: { // close window
+            (void)buf.readU8();
+            break;
+        }
+        case 0x31: { // craft progress bar
+            (void)buf.readU8();
+            (void)buf.readI16();
+            (void)buf.readI16();
+            break;
+        }
+        case 0x32: { // transaction
+            (void)int8_t(buf.readU8());
+            (void)buf.readI16();
+            (void)buf.readU8();
+            break;
+        }
+        case 0x33: { // update sign
+            (void)buf.readPosition();
+            for (int i = 0; i < 4; i++) buf.readString();
+            break;
+        }
+        case 0x36: { // open sign entity
+            (void)buf.readPosition();
+            break;
+        }
+        case 0x37: { // statistics
+            int32_t count = buf.readVarint();
+            for (int i = 0; i < count && buf.remaining() > 0; i++) {
+                buf.readString();
+                (void)buf.readVarint();
+            }
+            break;
+        }
+        case 0x3A: { // tab complete
+            int32_t count = buf.readVarint();
+            for (int i = 0; i < count && buf.remaining() > 0; i++) buf.readString();
+            break;
+        }
+        case 0x3B: { // scoreboard objective
+            buf.readString();
+            int8_t action = int8_t(buf.readU8());
+            if (action == 0 || action == 2) {
+                buf.readString();
+                buf.readString();
+            }
+            break;
+        }
+        case 0x3C: { // scoreboard score
+            buf.readString();
+            int32_t action = buf.readVarint();
+            buf.readString();
+            if (action != 1) (void)buf.readVarint();
+            break;
+        }
+        case 0x3D: { // scoreboard display objective
+            (void)int8_t(buf.readU8());
+            buf.readString();
+            break;
+        }
+        case 0x3E: { // scoreboard team
+            buf.readString();
+            int8_t mode = int8_t(buf.readU8());
+            if (mode == 0 || mode == 2) {
+                buf.readString();
+                buf.readString();
+                buf.readString();
+                (void)int8_t(buf.readU8());
+                buf.readString(); // name tag visibility
+                buf.readString(); // color
+            } else if (mode == 3 || mode == 4) {
+                int32_t players = buf.readVarint();
+                for (int i = 0; i < players && buf.remaining() > 0; i++) buf.readString();
+            }
+            break;
+        }
+        case 0x43: { // camera
+            (void)buf.readVarint();
+            break;
+        }
+        case 0x44: { // world border
+            int32_t action = buf.readVarint();
+            if (action == 0) {
+                (void)buf.readF64(); (void)buf.readF64();
+            } else if (action == 1) {
+                (void)buf.readF64();
+            } else if (action == 2) {
+                (void)buf.readF64(); (void)buf.readF64();
+            } else if (action == 3) {
+                (void)buf.readF64(); (void)buf.readF64();
+                (void)buf.readF64(); (void)buf.readF64();
+                (void)buf.readVarint();
+                (void)buf.readF64(); (void)buf.readF64();
+            }
+            break;
+        }
+        case 0x47: { // player list header/footer
+            buf.readString();
+            buf.readString();
+            break;
+        }
+        case 0x48: { // resource pack send (ignored; we keep procedural textures)
+            buf.readString();
+            buf.readString();
+            break;
+        }
+        case 0x49: { // update entity nbt
+            (void)buf.readVarint();
+            skipNbt(buf);
+            break;
+        }
+        case 0x34: { // map
+            (void)buf.readVarint();
+            (void)int8_t(buf.readU8());
+            int32_t icons = buf.readVarint();
+            for (int i = 0; i < icons; i++) {
+                (void)int8_t(buf.readU8());
+                (void)int8_t(buf.readU8());
+                (void)int8_t(buf.readU8());
+            }
+            int8_t columns = int8_t(buf.readU8());
+            if (columns > 0) {
+                (void)int8_t(buf.readU8()); // rows
+                (void)int8_t(buf.readU8()); // x
+                (void)int8_t(buf.readU8()); // z
+                int32_t len = buf.readVarint();
+                for (int i = 0; i < len && buf.remaining() > 0; i++) (void)buf.readU8();
+            }
+            break;
+        }
+        case 0x35: { // tile entity data
+            (void)buf.readPosition();
+            (void)buf.readU8();
+            skipNbt(buf);
+            break;
+        }
+        case 0x42: { // combat event
+            int32_t event = buf.readVarint();
+            if (event == 1) (void)buf.readVarint();
+            if (event == 1 || event == 2) (void)buf.readI32();
+            if (event == 2) (void)buf.readVarint();
+            if (event == 2) buf.readString();
             break;
         }
         default:

@@ -134,6 +134,12 @@ void PlayerController::moveWithCollision(const World& world, double dx, double d
     }
 }
 
+void PlayerController::toggleFlight() {
+    if (!state.mayFly) return;
+    state.flying = !state.flying;
+    if (state.flying) state.vel.y = 0.0; // cancel fall momentum on takeoff
+}
+
 void PlayerController::tick(const PlayerInput& in, const World& world) {
     state.yaw = in.yaw;
     state.pitch = in.pitch;
@@ -152,6 +158,29 @@ void PlayerController::tick(const PlayerInput& in, const World& world) {
     double strafeN = len > 1e-6 ? strafe / std::max(len, 1.0) : 0.0;
     double wishX = (-std::sin(yawR)) * fwdN + std::cos(yawR) * strafeN;
     double wishZ = std::cos(yawR) * fwdN + std::sin(yawR) * strafeN;
+
+    if (state.flying) {
+        // vanilla creative flight: no gravity, ~0.05 base accel, 0.9 drag,
+        // vertical via jump/sneak keys, sprint multiplies speed
+        double flyMult = 1.0;
+        if (in.sprint) flyMult = 2.0;
+        if (in.sneak) flyMult *= 0.5;
+        state.vel.x += wishX * 0.05 * flyMult;
+        state.vel.z += wishZ * 0.05 * flyMult;
+        double vyTarget = 0.0;
+        if (in.jump) vyTarget += 0.05 * flyMult * 2.0;
+        if (in.sneak) vyTarget -= 0.05 * flyMult * 2.0;
+        state.vel.y += vyTarget;
+        moveWithCollision(world, state.vel.x, state.vel.y, state.vel.z);
+        state.vel.x *= 0.91;
+        state.vel.y *= 0.6; // vanilla vertical drag while flying
+        state.vel.z *= 0.91;
+        if (std::abs(state.vel.x) < 1e-6) state.vel.x = 0;
+        if (std::abs(state.vel.y) < 1e-6) state.vel.y = 0;
+        if (std::abs(state.vel.z) < 1e-6) state.vel.z = 0;
+        state.sprinting = in.sprint;
+        return;
+    }
 
     if (state.inWater) {
         state.vel.x += wishX * WATER_ACCEL * mult;

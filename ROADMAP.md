@@ -7,9 +7,14 @@
 - ✅ **Tab list:** `player_info (0x38)` کامل (uuid باینری + properties + gamemode + ping) + رندر لیست با Tab. (v0.2)
 - ✅ **HUD کامل:** سلامتی (قلب‌ها)، گرسنگی (drumstick ها)، نوار + سطح تجربه از `update_health (0x06)` و `experience (0x1F)`. (v0.2)
 - ✅ **آسمان شب/روز:** رنگ آسمان و مه از `time_update (0x03)` با چرخه 24000 تیک vanilla. (v0.2)
+- ✅ **پروتکل کامل 1.8.9:** هر 74 پکت S→C پارس/هندل می‌شود (particles، sound، scoreboard، windowها، title، abilities، explosion، world event، update attributes، statistics، NBT کامل و…) + `map_chunk_bulk (0x26)` برای دانلود سریع دنیا. (v0.3)
+- ✅ **Hotbar واقعی:** `window_items (0x30)` / `set_slot (0x2F)` → آیتم‌های واقعی سرور در هات‌بار. (v0.3)
+- ✅ **Title/Subtitle سرور:** `title (0x45)` با fade/stay/times. (v0.3)
+- ✅ **پرواز کریتیو:** دابل-اسپیس toggle مثل vanilla + `abilities (0x39)` از سرور؛ sprint (Ctrl) و sneak (Shift) با `entity_action (0x0B)` به سرور. (v0.3)
+- ✅ **CI/Release:** workflow گیت‌هاب — هر push به main برای ویندوز بیلد، هر تگ v* یک Release با zip. (v0.3)
 - **رندر بازیکنان دیگر:** مدل بلاکی-شکل (steve از باکس‌ها) با skin؛ فعلاً باکس رنگی placeholder رندر می‌شود.
 - **Mining واقعی:** جدول hardness بلاک‌ها + پیشرفت mining با `block_break_animation (0x25)`؛ نگه‌داشتن کلیک چپ با تایمر بر اساس hardness و وضعیت tool.
-- **Inventory پایه:** `window_items (0x30)` / `set_slot (0x2F)` برای نگهداری آیتم‌های هات‌بار و رندر آیکن واقعی به‌جای پالت ثابت؛ کلیک راست با آیتم واقعی (slot کامل به‌جای -1).
+- **Inventory کلیک‌پذیر:** پنجره‌ی inventory با `window_click (0x0E)` + `open_window (0x2D)`.
 - **Respawn/Death screen:** صفحه مرگ + دکمه respawn با `client_command`.
 
 ## فاز 2 — دنیا و بلوک‌ها

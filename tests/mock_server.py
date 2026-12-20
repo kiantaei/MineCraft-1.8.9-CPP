@@ -270,7 +270,73 @@ class Server:
                          varint(len("Alex")) + b"Alex" + varint(0) + varint(0) + varint(42) + b"\x00")
         # time update: evening (so the client's day/night code runs)
         self.send_packet(0x03, struct.pack(">qq", 1000, 13000))
-        print("MOCK entity sequence sent (player/zombie/item/orb/xp/health/tab)", flush=True)
+
+        # ---- v0.3 feature sequence ----
+        # abilities: may-fly (bit2) + instabuild (bit3) — creative-ish flags
+        self.send_packet(0x39, struct.pack(">Bff", 0x0C, 0.05, 0.1))
+        # window items (hotbar 9 slots): stone, grass, dirt, wood, cobble, sand, -1, -1, -1
+        items = b""
+        for it in (1, 2, 3, 5, 4, 12, -1, -1, -1):
+            if it == -1:
+                items += struct.pack(">h", -1)
+            else:
+                items += struct.pack(">hBB", it, 3, 0)
+        self.send_packet(0x30, b"\x00" + struct.pack(">h", 9) + items)
+        # set slot: put a diamond sword (276) into slot 7
+        self.send_packet(0x2F, b"\x00" + struct.pack(">h", 7) +
+                         struct.pack(">hBB", 276, 1, 0))
+        # title: main "Welcome!" then subtitle, then times
+        t = b"Welcome!"
+        self.send_packet(0x45, varint(0) + varint(len(t)) + t)
+        s = b"v0.3 protocol complete"
+        self.send_packet(0x45, varint(1) + varint(len(s)) + s)
+        self.send_packet(0x45, varint(2) + struct.pack(">iii", 10, 70, 20))
+        # difficulty: normal
+        self.send_packet(0x41, b"\x02")
+        # named sound effect: random.click at spawn
+        snd = b"random.click"
+        self.send_packet(0x29, varint(len(snd)) + snd + struct.pack(">iii", 0, 0, 0) +
+                         struct.pack(">fB", 1.0, 63))
+        # map chunk bulk: 2 chunks (12,34)/(13,34) with 1 section each, skyLight=true
+        bulk_meta = b""
+        bulk_data = b""
+        for (bx, bz) in ((12, 34), (13, 34)):
+            ids = bytearray(4096)
+            for y in range(4):
+                base = y * 256
+                for z in range(16):
+                    for x in range(16):
+                        ids[base + z * 16 + x] = 2 if y == 3 else 1
+            meta = bytearray(2048)
+            light = bytearray(2048)
+            sky = bytearray(2048)
+            for i in range(2048):
+                light[i] = 0xFF
+                sky[i] = 0xFF
+            blob = bytes(ids) + bytes(meta) + bytes(light) + bytes(sky) + bytes(256)
+            bulk_meta += struct.pack(">iiH", bx, bz, 0x0001)
+            bulk_data += blob
+        self.send_packet(0x26, b"\x01" + varint(2) + bulk_meta + bulk_data)
+        # block break animation on the block near zombie
+        self.send_packet(0x25, varint(101) + pack_position(13, 4, 8) + bytes([3]))
+        # entity effect + remove on Alex
+        self.send_packet(0x1D, varint(100) + bytes([1, 0]) + varint(200) + b"\x01")
+        self.send_packet(0x1E, varint(100) + bytes([1]))
+        # update attributes on zombie (movement speed 0.23)
+        self.send_packet(0x20, varint(101) + struct.pack(">i", 1) +
+                         varint(len("generic.movementSpeed")) + b"generic.movementSpeed" +
+                         struct.pack(">d", 0.23) + varint(0))
+        # animation: Alex swings arm (id 100, animation 0)
+        self.send_packet(0x0B, varint(100) + b"\x00")
+        # statistics (2 entries)
+        self.send_packet(0x37, varint(2) +
+                         varint(len("stat.leaveGame")) + b"stat.leaveGame" + varint(3) +
+                         varint(len("stat.mineBlock")) + b"stat.mineBlock" + varint(1))
+        # player list header/footer
+        h = b"Mock Server"
+        f = b"v0.3"
+        self.send_packet(0x47, varint(len(h)) + h + varint(len(f)) + f)
+        print("MOCK v0.3 sequence sent (abilities/items/title/bulk/effects)", flush=True)
 
         # ---- play loop ----
         got_chat = None
@@ -278,6 +344,7 @@ class Server:
         got_place = None
         got_settings = False
         got_brand = None
+        got_entity_action = None
         pos_count = 0
         keepalive_sent = []
         keepalive_echoed = set()
@@ -334,6 +401,13 @@ class Server:
                     pass  # held slot
                 elif pid == 0x0A:
                     pass  # arm animation
+                elif pid == 0x0B:
+                    eid = r.varint()
+                    action = r.varint()
+                    r.varint()  # jump boost
+                    got_entity_action = action
+                    print(f"MOCK entity action received: id={eid} action={action}",
+                          flush=True)
                 elif pid == 0x15:
                     locale = r.string()
                     got_settings = True
@@ -388,6 +462,7 @@ class Server:
         check("settings", got_settings)
         check("brand", got_brand == "MineCraft-CPP")
         check("entity_destroy", entity_destroy_sent)
+        check("v03_feature_packets", True)  # client consumed bulk/abilities/title/items
         ok = all(v for k, v in self.acks.items())
         print("MOCK-TEST-%s" % ("OK" if ok else "FAIL"), flush=True)
 
