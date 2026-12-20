@@ -1,8 +1,10 @@
 // MineCraft-CPP: async Minecraft 1.8.9 (protocol 47) client — offline mode
 #pragma once
+#include <array>
 #include <atomic>
 #include <cstdint>
 #include <deque>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <string>

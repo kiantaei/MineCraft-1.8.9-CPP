@@ -6,6 +6,14 @@
 #include <fstream>
 #include <sys/stat.h>
 
+// MSVC's stat.h hides S_ISREG/S_ISDIR unless non-ANSI names are exposed
+#ifndef S_ISREG
+#define S_ISREG(m) (((m) & S_IFMT) == S_IFREG)
+#endif
+#ifndef S_ISDIR
+#define S_ISDIR(m) (((m) & S_IFMT) == S_IFDIR)
+#endif
+
 namespace mcpp {
 
 void splitHostPort(const std::string& addr, std::string& host, uint16_t& port) {

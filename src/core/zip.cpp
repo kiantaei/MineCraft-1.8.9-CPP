@@ -26,9 +26,10 @@ bool ZipReader::open(const std::string& path) {
     std::fclose(f);
     if (read != raw_.size()) return false;
 
-    // locate End Of Central Directory
-    ssize_t eocd = -1;
-    for (ssize_t i = ssize_t(raw_.size()) - 22; i >= 0 && i > ssize_t(raw_.size()) - 22 - 66000; i--) {
+    // locate End Of Central Directory (ssize_t is POSIX-only; use long long)
+    long long eocd = -1;
+    for (long long i = (long long)raw_.size() - 22;
+         i >= 0 && i > (long long)raw_.size() - 22 - 66000; i--) {
         if (rd32(raw_.data() + i) == 0x06054B50) {
             eocd = i;
             break;

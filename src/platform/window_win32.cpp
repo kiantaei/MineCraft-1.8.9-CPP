@@ -5,6 +5,12 @@
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
+#ifndef UNICODE
+#define UNICODE // wide-char APIs: IDC_ARROW -> IDC_ARROWW etc.
+#endif
+#ifndef _UNICODE
+#define _UNICODE
+#endif
 #include <windows.h>
 #include <vulkan/vulkan_win32.h>
 
@@ -206,7 +212,7 @@ public:
             default:
                 break;
         }
-        return DefWindowProcW(hwnd, msg, wparam, lparam);
+        return DefWindowProcW(hwnd_, msg, wparam, lparam);
     }
 
     bool pollEvents() override {
